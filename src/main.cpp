@@ -615,13 +615,14 @@ static void RenderMain(){
         gfx.SetSmoothingMode(SmoothingModeAntiAlias);
         gfx.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
-        FontFamily fam(L"Segoe UI");
-        if(fam.GetLastStatus()!=Ok) fam=FontFamily(GenericSansSerif());
-        Font fTitle(&fam,11.5f,FontStyleBold);
-        Font fBtn(&fam,11.0f,FontStyleBold);
-        Font fS1(&fam,9.5f,FontStyleBold);
-        Font fS2(&fam,9.0f,FontStyleRegular);
-        Font fTime(&fam,10.0f,FontStyleBold);
+        FontFamily famSegoe(L"Segoe UI");
+        const FontFamily* fam = (famSegoe.GetLastStatus()==Ok)
+                              ? &famSegoe : FontFamily::GenericSansSerif();
+        Font fTitle(fam,11.5f,FontStyleBold);
+        Font fBtn(fam,11.0f,FontStyleBold);
+        Font fS1(fam,9.5f,FontStyleBold);
+        Font fS2(fam,9.0f,FontStyleRegular);
+        Font fTime(fam,10.0f,FontStyleBold);
 
         StringFormat ctr; ctr.SetAlignment(StringAlignmentCenter); ctr.SetLineAlignment(StringAlignmentCenter);
         StringFormat lft; lft.SetLineAlignment(StringAlignmentCenter); lft.SetTrimming(StringTrimmingEllipsisCharacter);
