@@ -14,24 +14,12 @@ add_executable(VSRecorder WIN32
 )
 
 target_compile_definitions(VSRecorder PRIVATE
-  UNICODE
-  _UNICODE
-  _WIN32_WINNT=0x0601
-  WINVER=0x0601
-  NOMINMAX
+  UNICODE _UNICODE _WIN32_WINNT=0x0601 WINVER=0x0601 NOMINMAX
 )
 
-target_link_libraries(VSRecorder PRIVATE
-  gdiplus
-  ole32
-  user32
-  gdi32
-  shell32
-  advapi32
-)
+target_link_libraries(VSRecorder PRIVATE gdiplus ole32 user32 gdi32 shell32 advapi32)
 
 if(MSVC)
   target_compile_options(VSRecorder PRIVATE /W3)
-  # Disable auto-generated manifest to prevent duplicate resource error with the one in resource.rc
   target_link_options(VSRecorder PRIVATE "/MANIFEST:NO")
 endif()

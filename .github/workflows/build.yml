@@ -8,31 +8,22 @@ on:
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
-
       - name: Download FFmpeg
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/download_ffmpeg.ps1
-
       - name: Configure CMake
         run: cmake -S . -B build -A Win32
-
       - name: Build
         run: cmake --build build --config Release
-
       - name: Package Portable
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-
       - name: Build Installer
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1
-
       - name: Create Final Zip
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/final_zip.ps1
-
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
