@@ -16,15 +16,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path package | Out-Null
           Copy-Item build/Release/VSRecorder.exe package/
           @"
-          VS Recorder - native Windows, no FFmpeg, no extra DLLs.
+          VS RECORDER - 100% native Windows. No FFmpeg, no extra DLLs.
 
-          IF SOMETHING DOES NOT WORK:
-          A file named VSRecorder-log.txt is created next to VSRecorder.exe.
-          Send that file - it records every click, hotkey, and encoder result.
+          Glass control panel 500x125. Drag anywhere on the panel to move it.
 
-          Buttons: Record Pause Draw Stop Full-Screen Select-Region
-          Hotkeys: Ctrl+Shift+R / P / D / S,  Esc clears drawings
-          Draw mode keeps this window on top and clickable.
+          Record  Ctrl+Shift+R
+          Pause   Ctrl+Shift+P
+          Draw    Ctrl+Shift+D
+          Stop    Ctrl+Shift+S
+          Esc     erase all drawings AND turn Draw off
+
+          Full / Region set the capture area (disabled while recording).
+          Videos are saved beside VSRecorder.exe.
+          Diagnostics: VSRecorder-log.txt beside the EXE.
+
+          Windows 7 / 8 / 10 / 11, 32-bit and 64-bit.
+          Windows 'N' editions need Microsoft's Media Feature Pack.
           "@ | Set-Content package/README.txt -Encoding UTF8
       - name: Installer
         shell: pwsh
@@ -33,21 +40,28 @@ jobs:
           [Setup]
           AppName=VS Recorder
           AppVersion=1.0
+          AppPublisher=VS Recorder
           DefaultDirName={autopf}\VS Recorder
           DefaultGroupName=VS Recorder
           OutputDir=Output
           OutputBaseFilename=VSRecorder-Setup
           Compression=lzma
           SolidCompression=yes
+          UninstallDisplayIcon={app}\VSRecorder.exe
           [Files]
           Source: "package\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
           [Icons]
           Name: "{group}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
+          Name: "{group}\Uninstall VS Recorder"; Filename: "{uninstallexe}"
           Name: "{commondesktop}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
+          [Run]
+          Filename: "{app}\VSRecorder.exe"; Description: "Launch VS Recorder"; Flags: nowait postinstall skipifsilent
           "@
           Set-Content installer.iss -Value $iss -Encoding ASCII
           $i = Get-ChildItem "C:\Program Files (x86)","C:\Program Files" -Recurse -Filter ISCC.exe -EA SilentlyContinue | Select -First 1
+          if (-not $i) { throw "ISCC.exe not found" }
           & $i.FullName installer.iss
+          if (!(Test-Path "Output/VSRecorder-Setup.exe")) { throw "Installer not produced" }
       - name: Zip
         shell: pwsh
         run: |
