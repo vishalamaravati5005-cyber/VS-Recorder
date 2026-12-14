@@ -12,18 +12,45 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
-      - name: Download FFmpeg
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/download_ffmpeg.ps1
       - name: Configure CMake
         run: cmake -S . -B build -A Win32
       - name: Build
         run: cmake --build build --config Release
       - name: Package Portable
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item build/Release/VSRecorder.exe package/VSRecorder.exe
+          Set-Content -Path package/README.txt -Value "VS Recorder - 100% Native Windows. No external dependencies."
       - name: Build Installer
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+        run: |
+          $iss = @"
+          [Setup]
+          AppName=VS Recorder
+          AppVersion=1.0
+          AppPublisher=VS Recorder
+          DefaultDirName={autopf}\VS Recorder
+          DefaultGroupName=VS Recorder
+          OutputDir=Output
+          OutputBaseFilename=VSRecorder-Setup
+          Compression=lzma
+          SolidCompression=yes
+          PrivilegesRequired=admin
+          [Files]
+          Source: "package\*"; DestDir: "{app}"; Flags: recursesubdirs
+          [Icons]
+          Name: "{group}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
+          Name: "{commondesktop}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
+          "@
+          Set-Content -Path installer.iss -Value $iss -Encoding ASCII
+          $iscc = Get-ChildItem -Path "C:\Program Files (x86)", "C:\Program Files" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc.FullName installer.iss
       - name: Create Final Zip
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/final_zip.ps1
+        run: |
+          New-Item -ItemType Directory -Force -Path final | Out-Null
+          Copy-Item -Path package -Destination final/portable -Recurse -Force
+          Copy-Item Output/VSRecorder-Setup.exe final/VSRecorder-Setup.exe
+          Compress-Archive -Path final/* -DestinationPath VSRecorder-Windows.zip -Force
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

@@ -13,6 +13,10 @@
 #endif
 
 #include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
 #include <gdiplus.h>
 #include <vector>
 #include <mutex>
@@ -21,15 +25,15 @@
 #include <string>
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstdint>
 
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "advapi32.lib")
 
 using namespace Gdiplus;
 
@@ -44,8 +48,6 @@ using namespace Gdiplus;
 #define HOT_PAUSE            202
 #define HOT_DRAW             203
 #define HOT_STOP             204
-
-#define WM_APP_FFMPEG_FAIL   (WM_APP + 1)
 
 enum class CaptureMode { FullScreen, Region };
 
@@ -67,11 +69,13 @@ struct AppState
     std::vector<Stroke> strokes;
     std::mutex strokeMutex;
 
-    HANDLE ffmpegProcess = NULL;
-    HANDLE ffmpegPipe = NULL;
+    IMFSinkWriter* pWriter = NULL;
+    DWORD streamIndex = 0;
+    LONGLONG rtStart = 0;
+    LONGLONG rtDuration = 0;
 
     std::thread recordThread;
-    int fps = 15;
+    int fps = 30;
     std::wstring outputPath;
 };
 
@@ -91,7 +95,6 @@ void ShowDrawOverlay();
 void SetFullScreen();
 void StartSelectRegion();
 void ClearStrokes();
-void StopFFmpeg();
 void StopRecording(bool showSave = true);
 void RecordLoop(RECT src, int w, int h, int fps);
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -110,13 +113,6 @@ std::wstring GetModuleDir()
     size_t pos = s.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return L".";
     return s.substr(0, pos);
-}
-
-std::wstring GetFfmpegPath()
-{
-    std::wstring p = GetModuleDir() + L"\\ffmpeg.exe";
-    if (FileExists(p)) return p;
-    return L"ffmpeg.exe";
 }
 
 std::wstring MakeOutputPath()
@@ -149,73 +145,91 @@ bool TryExcludeFromCapture(HWND hwnd)
     return fn(hwnd, 17) ? true : false;
 }
 
-bool StartFFmpeg(int w, int h, int fps, const std::wstring& out)
+HRESULT CreateMediaWriter(int w, int h, int fps, const std::wstring& path)
 {
-    std::wstring ffmpeg = GetFfmpegPath();
-    std::wstring dir = GetModuleDir();
+    HRESULT hr = S_OK;
+    IMFMediaType* pVideoType = NULL;
+    
+    hr = MFCreateSinkWriterFromURL(path.c_str(), NULL, NULL, &g.pWriter);
+    if (FAILED(hr)) return hr;
 
-    SECURITY_ATTRIBUTES sa = {};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
+    hr = MFCreateMediaType(&pVideoType);
+    if (FAILED(hr)) goto done;
 
-    HANDLE readPipe = NULL, writePipe = NULL;
-    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
-    SetHandleInformation(writePipe, HANDLE_FLAG_INHERIT, 0);
+    hr = pVideoType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (FAILED(hr)) goto done;
 
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-    if (nul == INVALID_HANDLE_VALUE) nul = NULL;
+    hr = pVideoType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    if (FAILED(hr)) goto done;
 
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = readPipe;
-    si.hStdOutput = nul ? nul : GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = nul ? nul : GetStdHandle(STD_ERROR_HANDLE);
+    hr = MFSetAttributeSize(pVideoType, MF_MT_FRAME_SIZE, w, h);
+    if (FAILED(hr)) goto done;
 
-    PROCESS_INFORMATION pi = {};
-    std::wstring cmd = L"\"" + ffmpeg + L"\" -hide_banner -loglevel error "
-        L"-f rawvideo -pix_fmt bgr24 -s " + std::to_wstring(w) + L"x" + std::to_wstring(h) +
-        L" -r " + std::to_wstring(fps) + L" -i pipe:0 "
-        L"-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -movflags +faststart -y \"" + out + L"\"";
+    hr = MFSetAttributeRatio(pVideoType, MF_MT_FRAME_RATE, fps, 1);
+    if (FAILED(hr)) goto done;
 
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(0);
+    hr = MFSetAttributeRatio(pVideoType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (FAILED(hr)) goto done;
 
-    BOOL ok = CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, TRUE, 0, NULL, dir.c_str(), &si, &pi);
-    if (nul) CloseHandle(nul);
-    CloseHandle(readPipe);
+    hr = pVideoType->SetUINT32(MF_MT_AVG_BITRATE, w * h * 3 * 8 * fps);
+    if (FAILED(hr)) goto done;
 
-    if (!ok) { CloseHandle(writePipe); return false; }
+    hr = pVideoType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (FAILED(hr)) goto done;
 
-    g.ffmpegPipe = writePipe;
-    g.ffmpegProcess = pi.hProcess;
-    CloseHandle(pi.hThread);
+    hr = g.pWriter->AddStream(pVideoType, &g.streamIndex);
+    if (FAILED(hr)) goto done;
 
-    Sleep(350);
-    DWORD code = 0;
-    if (GetExitCodeProcess(g.ffmpegProcess, &code) && code != STILL_ACTIVE) {
-        StopFFmpeg();
-        return false;
-    }
-    return true;
+    hr = g.pWriter->SetInputMediaType(g.streamIndex, pVideoType, NULL);
+    if (FAILED(hr)) goto done;
+
+    hr = g.pWriter->BeginWriting();
+
+done:
+    if (pVideoType) pVideoType->Release();
+    return hr;
 }
 
-bool WriteFrame(const void* data, DWORD size)
+HRESULT WriteVideoFrame(IMFSinkWriter* pWriter, DWORD streamIndex, const BYTE* pData, UINT32 cbData, LONGLONG rtStart, LONGLONG rtDuration)
 {
-    if (!g.ffmpegPipe) return false;
-    DWORD written = 0;
-    return WriteFile(g.ffmpegPipe, data, size, &written, NULL) && written == size;
-}
+    HRESULT hr = S_OK;
+    IMFSample* pSample = NULL;
+    IMFMediaBuffer* pBuffer = NULL;
+    BYTE* pDest = NULL;
 
-void StopFFmpeg()
-{
-    if (g.ffmpegPipe) { CloseHandle(g.ffmpegPipe); g.ffmpegPipe = NULL; }
-    if (g.ffmpegProcess) {
-        if (WaitForSingleObject(g.ffmpegProcess, 5000) == WAIT_TIMEOUT)
-            TerminateProcess(g.ffmpegProcess, 1);
-        CloseHandle(g.ffmpegProcess);
-        g.ffmpegProcess = NULL;
-    }
+    hr = MFCreateMemoryBuffer(cbData, &pBuffer);
+    if (FAILED(hr)) goto done;
+
+    hr = pBuffer->Lock(&pDest, NULL, NULL);
+    if (FAILED(hr)) goto done;
+
+    hr = MFCopyImage(pDest, cbData, pData, cbData, cbData, 1);
+    if (FAILED(hr)) goto done;
+
+    hr = pBuffer->Unlock();
+    if (FAILED(hr)) goto done;
+
+    hr = pBuffer->SetCurrentLength(cbData);
+    if (FAILED(hr)) goto done;
+
+    hr = MFCreateSample(&pSample);
+    if (FAILED(hr)) goto done;
+
+    hr = pSample->AddBuffer(pBuffer);
+    if (FAILED(hr)) goto done;
+
+    hr = pSample->SetSampleTime(rtStart);
+    if (FAILED(hr)) goto done;
+
+    hr = pSample->SetSampleDuration(rtDuration);
+    if (FAILED(hr)) goto done;
+
+    hr = pWriter->WriteSample(streamIndex, pSample);
+
+done:
+    if (pSample) pSample->Release();
+    if (pBuffer) pBuffer->Release();
+    return hr;
 }
 
 void RecordLoop(RECT src, int w, int h, int fps)
@@ -228,15 +242,18 @@ void RecordLoop(RECT src, int w, int h, int fps)
     bmi.bmiHeader.biWidth = w;
     bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biBitCount = 24;
     bmi.bmiHeader.biCompression = BI_RGB;
 
     void* bits = nullptr;
     HBITMAP hbmp = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
     HGDIOBJ oldBmp = SelectObject(hdcMem, hbmp);
 
-    std::vector<uint8_t> bgr((size_t)w * h * 3);
-    const int frameDelay = 1000 / fps;
+    UINT32 cbImage = w * 3 * ((h + 1) & ~1);
+    std::vector<BYTE> frameBuffer(cbImage);
+
+    LONGLONG rtFrameDuration = 10000000 / fps;
+    LONGLONG rtStart = 0;
 
     while (!g.stopRequested.load()) {
         auto start = std::chrono::steady_clock::now();
@@ -266,27 +283,29 @@ void RecordLoop(RECT src, int w, int h, int fps)
                 }
             }
 
-            uint8_t* srcBytes = (uint8_t*)bits;
-            int srcStride = w * 4;
+            BYTE* pSrc = (BYTE*)bits;
+            BYTE* pDest = frameBuffer.data();
+            int srcStride = ((w * 3 + 3) & ~3);
+
             for (int y = 0; y < h; ++y) {
-                uint8_t* s = srcBytes + y * srcStride;
-                uint8_t* d = bgr.data() + (size_t)y * w * 3;
-                for (int x = 0; x < w; ++x) {
-                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
-                    s += 4; d += 3;
-                }
+                memcpy(pDest, pSrc, w * 3);
+                pSrc += srcStride;
+                pDest += w * 3;
             }
 
-            if (!WriteFrame(bgr.data(), (DWORD)bgr.size())) {
+            HRESULT hr = WriteVideoFrame(g.pWriter, g.streamIndex, frameBuffer.data(), cbImage, rtStart, rtFrameDuration);
+            if (FAILED(hr)) {
                 g.stopRequested.store(true);
-                PostMessageW(g_hwndMain, WM_APP_FFMPEG_FAIL, 0, 0);
+                PostMessageW(g_hwndMain, WM_APP + 1, 0, 0);
                 break;
             }
+
+            rtStart += rtFrameDuration;
         }
 
         auto end = std::chrono::steady_clock::now();
         int elapsed = (int)std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-        int sleepMs = frameDelay - elapsed;
+        int sleepMs = (1000 / fps) - elapsed;
         if (sleepMs > 0) Sleep(sleepMs);
         else Sleep(1);
     }
@@ -316,16 +335,15 @@ void StartRecording()
     src.bottom = src.top + h;
 
     g.outputPath = MakeOutputPath();
-    g_status = L"Starting FFmpeg...";
+    g_status = L"Initializing Media Foundation...";
     InvalidateRect(g_hwndMain, NULL, FALSE);
 
-    if (!StartFFmpeg(w, h, g.fps, g.outputPath)) {
-        std::wstring err = L"Failed to start FFmpeg.\n\n";
-        err += L"1. Make sure 'ffmpeg.exe' is in the SAME FOLDER as 'VSRecorder.exe'.\n";
-        err += L"2. If you downloaded the ZIP, open the 'portable' folder and run it from there.\n";
-        err += L"3. Check if your antivirus is blocking FFmpeg.";
+    HRESULT hr = CreateMediaWriter(w, h, g.fps, g.outputPath);
+    if (FAILED(hr)) {
+        std::wstring err = L"Failed to create video writer.\n\nError code: " + std::to_wstring(hr) + L"\n\n";
+        err += L"Make sure Windows Media Foundation is available on your system.";
         MessageBoxW(g_hwndMain, err.c_str(), L"VS Recorder - Error", MB_OK | MB_ICONERROR);
-        g_status = L"ERROR: ffmpeg.exe missing or blocked!";
+        g_status = L"ERROR: Media Foundation initialization failed!";
         InvalidateRect(g_hwndMain, NULL, FALSE);
         return;
     }
@@ -345,7 +363,13 @@ void StopRecording(bool showSave)
     if (!g.recording) return;
     g.stopRequested.store(true);
     if (g.recordThread.joinable()) g.recordThread.join();
-    StopFFmpeg();
+
+    if (g.pWriter) {
+        g.pWriter->Finalize();
+        g.pWriter->Release();
+        g.pWriter = NULL;
+    }
+
     g.recording = false;
     g.pauseFlag.store(false);
     UpdateStatus();
@@ -504,7 +528,6 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_selDragging = true; g_selStart = { x, y }; g_selEnd = { x, y };
                 SetCapture(hwnd);
             } else if (g.drawMode) {
-                // FIXED: Explicit Stroke initialization
                 Stroke s;
                 POINT pt = { x, y };
                 s.pts.push_back(pt);
@@ -716,7 +739,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         case WM_ERASEBKGND: return 1;
-        case WM_APP_FFMPEG_FAIL: {
+        case WM_APP + 1: {
             StopRecording(false);
             return 0;
         }
@@ -736,6 +759,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)hPrevInstance; (void)lpCmdLine;
     g_hInst = hInstance;
     SetProcessDPIAware();
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    MFStartup(MF_VERSION);
 
     GdiplusStartupInput gdipInput;
     ULONG_PTR gdipToken = 0;
@@ -788,5 +814,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     GdiplusShutdown(gdipToken);
+    MFShutdown();
+    CoUninitialize();
     return (int)msg.wParam;
 }
