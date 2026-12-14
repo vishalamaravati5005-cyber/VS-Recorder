@@ -16,6 +16,9 @@
 #endif
 
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <mmsystem.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfobjects.h>
@@ -31,6 +34,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 
 #pragma comment(lib,"mf.lib")
 #pragma comment(lib,"mfplat.lib")
@@ -41,26 +45,37 @@
 #pragma comment(lib,"gdi32.lib")
 #pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"winmm.lib")
 
 using namespace Gdiplus;
 
-/* ---- control ids ---- */
 #define C_NONE   -1
 #define C_DRAG   -2
 #define C_MIN     6
 #define C_CLOSE   7
+#define C_SND     8
+#define C_RES     9
+#define C_FPS    10
+
 #define HK_REC 201
 #define HK_PAU 202
 #define HK_DRW 203
 #define HK_STP 204
 #define HK_ESC 205
+
 #define WM_REC_OK  (WM_APP+1)
 #define WM_REC_BAD (WM_APP+2)
 #define WM_REC_END (WM_APP+3)
+#define WM_TRAY    (WM_APP+10)
+
+#define IDM_SHOW  301
+#define IDM_PAUSE 302
+#define IDM_STOP  303
+#define IDM_HIDE  304
+#define IDM_EXIT  305
 
 static const int UI_W = 500;
 static const int UI_H = 125;
-static const int FPS  = 20;
 static const int PENW = 4;
 
 enum class Mode { Full, Region };
@@ -75,10 +90,13 @@ static struct {
     std::atomic<unsigned> frames{0};
     Mode mode=Mode::Full;
     RECT rc{0,0,800,600};
+    int resMode=1;          /* 0 native, 1 = 1080p, 2 = 720p */
+    int fps=20;             /* 20 or 30 */
+    bool sound=true;
     std::vector<Stroke> strokes;
     std::mutex mtx;
     std::thread th;
-    std::wstring outMp4, outWmv, hkFail;
+    std::wstring outMp4, outWmv, hkFail, saveDir;
 } g;
 
 static HINSTANCE hInst=NULL;
@@ -92,10 +110,14 @@ static HBITMAP ovlDib=NULL; static void* ovlBits=NULL;
 static HBITMAP uiDib=NULL;  static void* uiBits=NULL;
 static DWORD lastPaint=0;
 static int hoverId=C_NONE, pressId=C_NONE;
-static RECT btn[6], rMin, rClose;
-static std::wstring logPath;
+static RECT btn[6], rMin, rClose, rSnd, rRes, rFps;
+static std::wstring logPath, iniPath;
+static bool trayOn=false;
+static HANDLE oneInstance=NULL;
 
-/* ---------------- log ---------------- */
+static struct { bool on=false; int id=C_NONE; REAL x=0,y=0; DWORD t0=0; } rip;
+
+/* ---------------- logging ---------------- */
 static void LOG(const std::wstring& s){
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t b[64]; swprintf_s(b,L"[%02d:%02d:%02d.%03d] ",t.wHour,t.wMinute,t.wSecond,t.wMilliseconds);
@@ -118,12 +140,6 @@ static std::wstring Dir(){
     std::wstring s=p; size_t k=s.find_last_of(L"\\/");
     return k==std::wstring::npos?L".":s.substr(0,k);
 }
-static std::wstring Stamp(const wchar_t* ext){
-    SYSTEMTIME t; GetLocalTime(&t); wchar_t b[160];
-    swprintf_s(b,L"VSRecorder_%04d%02d%02d_%02d%02d%02d.%s",
-        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,ext);
-    return Dir()+L"\\"+b;
-}
 static std::wstring BaseName(const std::wstring& p){
     size_t k=p.find_last_of(L"\\/"); return k==std::wstring::npos?p:p.substr(k+1);
 }
@@ -141,10 +157,112 @@ static void ExclCapture(HWND h){
     HMODULE u=GetModuleHandleW(L"user32.dll"); if(!u) return;
     F f=(F)GetProcAddress(u,"SetWindowDisplayAffinity"); if(f) f(h,0x11);
 }
+static BYTE Clamp255(int v){ return (BYTE)(v<0?0:(v>255?255:v)); }
+
+/* ---------------- settings ---------------- */
+static void SettingsInit(){
+    wchar_t app[MAX_PATH]={};
+    if(SUCCEEDED(SHGetFolderPathW(NULL,CSIDL_APPDATA,NULL,0,app))){
+        std::wstring d=std::wstring(app)+L"\\VSRecorder";
+        CreateDirectoryW(d.c_str(),NULL);
+        iniPath=d+L"\\settings.ini";
+    } else iniPath=Dir()+L"\\VSRecorder.ini";
+}
+static int  GetSet(const wchar_t* k,int def){ return GetPrivateProfileIntW(L"ui",k,def,iniPath.c_str()); }
+static void PutSet(const wchar_t* k,int v){
+    wchar_t b[32]; swprintf_s(b,L"%d",v);
+    WritePrivateProfileStringW(L"ui",k,b,iniPath.c_str());
+}
+static void SavePos(){
+    if(!hMain) return;
+    RECT r; GetWindowRect(hMain,&r);
+    PutSet(L"x",r.left); PutSet(L"y",r.top);
+}
+static void LoadSettings(){
+    g.sound   = GetSet(L"sound",1)!=0;
+    g.resMode = std::max(0,std::min(2,GetSet(L"res",1)));
+    int f     = GetSet(L"fps",20);
+    g.fps     = (f==30)?30:20;
+}
+
+/* ---------------- sound (synthesised, no assets) ---------------- */
+static std::vector<BYTE> wavClick, wavRec, wavStop, wavTick, wavErr;
+static void GenTone(std::vector<BYTE>& out,double f0,double f1,double ms,double vol,int shape){
+    const int rate=44100;
+    int n=(int)(ms*0.001*rate);
+    if(n<1) n=1;
+    DWORD data=n*2, riff=36+data;
+    out.clear(); out.resize(44+data);
+    BYTE* p=out.data();
+    memcpy(p,"RIFF",4); p+=4; memcpy(p,&riff,4); p+=4;
+    memcpy(p,"WAVE",4); p+=4; memcpy(p,"fmt ",4); p+=4;
+    DWORD fmt=16; memcpy(p,&fmt,4); p+=4;
+    WORD pcm=1,ch=1; memcpy(p,&pcm,2); p+=2; memcpy(p,&ch,2); p+=2;
+    DWORD sr=rate,br=rate*2; memcpy(p,&sr,4); p+=4; memcpy(p,&br,4); p+=4;
+    WORD al=2,bits=16; memcpy(p,&al,2); p+=2; memcpy(p,&bits,2); p+=2;
+    memcpy(p,"data",4); p+=4; memcpy(p,&data,4); p+=4;
+    short* s=(short*)p;
+    double ph=0.0;
+    for(int i=0;i<n;++i){
+        double t=(double)i/n;
+        double f=f0+(f1-f0)*t;
+        ph += 2.0*3.14159265358979*f/rate;
+        double v=std::sin(ph);
+        if(shape==1) v = v>=0 ? 0.6 : -0.6;
+        double atk = std::min(1.0, i/(0.004*rate));
+        double env = atk * std::pow(1.0-t, 2.2);
+        int q=(int)(v*env*vol*32767.0);
+        s[i]=(short)(q>32767?32767:(q<-32768?-32768:q));
+    }
+}
+static void SoundInit(){
+    GenTone(wavClick,1480,1180, 42,0.30,0);
+    GenTone(wavRec,   620,1040,165,0.34,0);
+    GenTone(wavStop,  980, 420,185,0.32,0);
+    GenTone(wavTick,  900, 900, 30,0.22,0);
+    GenTone(wavErr,   240, 180,210,0.28,1);
+}
+static void Play(std::vector<BYTE>& w){
+    if(!g.sound || w.empty()) return;
+    PlaySoundW((LPCWSTR)w.data(),NULL,SND_MEMORY|SND_ASYNC|SND_NODEFAULT);
+}
+
+/* ---------------- output paths ---------------- */
+static std::wstring SaveDir(){
+    if(!g.saveDir.empty()) return g.saveDir;
+    wchar_t v[MAX_PATH]={};
+    std::wstring base;
+    if(SUCCEEDED(SHGetFolderPathW(NULL,CSIDL_MYVIDEO,NULL,0,v))) base=v;
+    else{
+        wchar_t u[MAX_PATH]={};
+        if(SUCCEEDED(SHGetFolderPathW(NULL,CSIDL_PROFILE,NULL,0,u))) base=std::wstring(u)+L"\\Videos";
+        else base=Dir();
+    }
+    CreateDirectoryW(base.c_str(),NULL);
+    std::wstring d=base+L"\\VS Recorder";
+    CreateDirectoryW(d.c_str(),NULL);
+    DWORD a=GetFileAttributesW(d.c_str());
+    g.saveDir = (a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DIRECTORY)) ? d : Dir();
+    return g.saveDir;
+}
+static std::wstring Stamp(const wchar_t* ext){
+    SYSTEMTIME t; GetLocalTime(&t); wchar_t b[160];
+    swprintf_s(b,L"VSRecorder_%04d%02d%02d_%02d%02d%02d.%s",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,ext);
+    return SaveDir()+L"\\"+b;
+}
+static void OutSize(int cw,int ch,int& tw,int& th){
+    if(g.resMode==1){ tw=1920; th=1080; }
+    else if(g.resMode==2){ tw=1280; th=720; }
+    else { tw=cw&~1; th=ch&~1; }
+}
+static const wchar_t* ResLabel(){
+    return g.resMode==1?L"1080p":(g.resMode==2?L"720p":L"NATIVE");
+}
 
 void UpdateStatus(); void RenderMain(); void ShowOverlay(); void SetFull();
-void StartSelect(); void StopRec(bool); void ExitDraw();
-static void EscHotkey(bool);
+void StartSelect(); void StopRec(bool); void ExitDraw(); void TogglePause();
+static void EscHotkey(bool); static void SyncTray(); static void HidePanel(); static void ShowPanel();
 LRESULT CALLBACK OvlProc(HWND,UINT,WPARAM,LPARAM);
 
 /* ---------------- colour conversion ---------------- */
@@ -165,16 +283,18 @@ static void ToNV12(const BYTE* s,int stride,int w,int h,BYTE* nv){
             int b=(p0[0]+p0[4]+p1[0]+p1[4])>>2;
             int gg=(p0[1]+p0[5]+p1[1]+p1[5])>>2;
             int r=(p0[2]+p0[6]+p1[2]+p1[6])>>2;
-            uv[x]=(BYTE)(((-38*r-74*gg+112*b+128)>>8)+128);
-            uv[x+1]=(BYTE)(((112*r-94*gg-18*b+128)>>8)+128);
+            uv[x]  =(BYTE)(((-38*r-74*gg+112*b+128)>>8)+128);
+            uv[x+1]=(BYTE)(((112*r-94*gg- 18*b+128)>>8)+128);
             p0+=8; p1+=8;
         }
     }
 }
 
 /* ---------------- strokes ---------------- */
-static void PaintStrokes(Graphics& gfx,int ox,int oy){
+static void PaintStrokes(Graphics& gfx,int ox,int oy,double sc,double dx,double dy){
+    gfx.ScaleTransform((REAL)sc,(REAL)sc);
     gfx.TranslateTransform((REAL)-ox,(REAL)-oy);
+    if(dx!=0.0||dy!=0.0) gfx.TranslateTransform((REAL)dx,(REAL)dy,MatrixOrderAppend);
     Pen pen(Color(255,225,29,42),(REAL)PENW);
     pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
     SolidBrush dot(Color(255,225,29,42));
@@ -188,9 +308,6 @@ static void PaintStrokes(Graphics& gfx,int ox,int oy){
                 gfx.DrawLine(&pen,s.pts[i-1].x,s.pts[i-1].y,s.pts[i].x,s.pts[i].y);
     }
     gfx.ResetTransform();
-}
-static void PaintStrokesHDC(HDC dc,int ox,int oy){
-    Graphics gfx(dc); gfx.SetSmoothingMode(SmoothingModeAntiAlias); PaintStrokes(gfx,ox,oy);
 }
 
 /* ---------------- draw overlay ---------------- */
@@ -208,16 +325,16 @@ static void OvlRender(){
     if(!hOvl||!ovlShown||!ovlDib||!ovlBits||ovlW<=0||ovlH<=0) return;
     int w=ovlW,h=ovlH;
     {
-        /* outright reset: alpha-1 blend would never erase old strokes.
-           0x01010101 = premultiplied alpha 1 -> hit-testable, visually neutral */
         memset(ovlBits,0x01,(size_t)w*h*4);
         Bitmap bmp(w,h,w*4,PixelFormat32bppPARGB,(BYTE*)ovlBits);
         Graphics gfx(&bmp);
         gfx.SetSmoothingMode(SmoothingModeAntiAlias);
         gfx.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         if(g.selecting){
-            FontFamily fam(L"Segoe UI"); Font f(&fam,20.0f,FontStyleBold);
-            SolidBrush sh(Color(150,0,0,0)); SolidBrush wh(Color(255,255,255,255));
+            FontFamily fam(L"Segoe UI");
+            const FontFamily* fp = (fam.GetLastStatus()==Ok)?&fam:FontFamily::GenericSansSerif();
+            Font f(fp,20.0f,FontStyleBold);
+            SolidBrush sh(Color(160,0,0,0)); SolidBrush wh(Color(255,255,255,255));
             gfx.DrawString(L"Drag to select capture area   ·   Esc cancels",-1,&f,PointF(25.0f,25.0f),&sh);
             gfx.DrawString(L"Drag to select capture area   ·   Esc cancels",-1,&f,PointF(24.0f,24.0f),&wh);
             if(selDrag){
@@ -228,7 +345,7 @@ static void OvlRender(){
                 gfx.DrawRectangle(&p,r.left,r.top,r.right-r.left,r.bottom-r.top);
             }
         } else if(g.drawMode){
-            PaintStrokes(gfx,ovlX,ovlY);
+            PaintStrokes(gfx,ovlX,ovlY,1.0,0.0,0.0);
         }
     }
     HDC scr=GetDC(NULL), mem=CreateCompatibleDC(scr);
@@ -261,12 +378,90 @@ static void ShowOverlay(){
         ovlShown=true;
         SetWindowPos(hOvl,HWND_TOPMOST,ovlX,ovlY,ovlW,ovlH,SWP_SHOWWINDOW|SWP_NOACTIVATE);
         OvlRender();
-        SetWindowPos(hMain,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        if(hMain && IsWindowVisible(hMain))
+            SetWindowPos(hMain,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     } else { ovlShown=false; ShowWindow(hOvl,SW_HIDE); }
 }
 
+/* ---------------- tray ---------------- */
+static void TrayTip(){
+    if(!trayOn) return;
+    NOTIFYICONDATAW n{}; n.cbSize=sizeof(n); n.hWnd=hMain; n.uID=1; n.uFlags=NIF_TIP;
+    unsigned sec=g.frames.load()/(unsigned)(g.fps>0?g.fps:20);
+    wchar_t tip[128];
+    if(g.recording.load())
+        swprintf_s(tip,L"VS Recorder — %s %02u:%02u\nCtrl+Shift+S stops",
+                   g.paused.load()?L"Paused":L"Recording",sec/60,sec%60);
+    else swprintf_s(tip,L"VS Recorder — idle\nClick to open");
+    wcscpy_s(n.szTip,tip);
+    Shell_NotifyIconW(NIM_MODIFY,&n);
+}
+static void TrayAdd(){
+    if(trayOn) return;
+    NOTIFYICONDATAW n{}; n.cbSize=sizeof(n);
+    n.hWnd=hMain; n.uID=1;
+    n.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
+    n.uCallbackMessage=WM_TRAY;
+    n.hIcon=LoadIconW(hInst,MAKEINTRESOURCE(1));
+    wcscpy_s(n.szTip,L"VS Recorder");
+    Shell_NotifyIconW(NIM_ADD,&n);
+    n.uVersion=NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION,&n);
+    trayOn=true; TrayTip();
+}
+static void TrayRemove(){
+    if(!trayOn) return;
+    NOTIFYICONDATAW n{}; n.cbSize=sizeof(n); n.hWnd=hMain; n.uID=1;
+    Shell_NotifyIconW(NIM_DELETE,&n);
+    trayOn=false;
+}
+static void SyncTray(){
+    bool need = g.recording.load() || (hMain && !IsWindowVisible(hMain));
+    if(need) TrayAdd(); else TrayRemove();
+}
+static void HidePanel(){
+    if(!hMain) return;
+    SavePos();
+    ShowWindow(hMain,SW_HIDE);
+    TrayAdd();
+    LOG(L"panel hidden to tray");
+    if(g.drawMode && hOvl){ SetForegroundWindow(hOvl); SetFocus(hOvl); }
+}
+static void ShowPanel(){
+    if(!hMain) return;
+    ShowWindow(hMain,SW_SHOW);
+    SetWindowPos(hMain,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
+    RenderMain();
+    SetForegroundWindow(hMain); SetFocus(hMain);
+    SyncTray();
+    LOG(L"panel restored");
+}
+static void TrayMenu(){
+    POINT pt; GetCursorPos(&pt);
+    HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,IDM_SHOW,L"Open VS Recorder");
+    AppendMenuW(m,MF_STRING,IDM_HIDE,L"Hide panel");
+    AppendMenuW(m,MF_SEPARATOR,0,NULL);
+    AppendMenuW(m,g.recording.load()?MF_STRING:MF_STRING|MF_GRAYED,IDM_PAUSE,
+                g.paused.load()?L"Resume recording":L"Pause recording");
+    AppendMenuW(m,g.recording.load()?MF_STRING:MF_STRING|MF_GRAYED,IDM_STOP,L"Stop and save");
+    AppendMenuW(m,MF_SEPARATOR,0,NULL);
+    AppendMenuW(m,MF_STRING,IDM_EXIT,L"Exit");
+    SetForegroundWindow(hMain);
+    int cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,hMain,NULL);
+    DestroyMenu(m);
+    PostMessageW(hMain,WM_NULL,0,0);
+    switch(cmd){
+    case IDM_SHOW: ShowPanel(); break;
+    case IDM_HIDE: HidePanel(); break;
+    case IDM_PAUSE: TogglePause(); break;
+    case IDM_STOP: StopRec(true); break;
+    case IDM_EXIT: DestroyWindow(hMain); break;
+    }
+}
+
 /* ---------------- encoder ---------------- */
-static HRESULT OpenWriter(int w,int h,const std::wstring& f,IMFSinkWriter** pw,DWORD* ps,bool wmv){
+static HRESULT OpenWriter(int w,int h,int fps,const std::wstring& f,IMFSinkWriter** pw,DWORD* ps,bool wmv){
     IMFSinkWriter* wr=NULL; IMFAttributes* at=NULL;
     IMFMediaType* ot=NULL; IMFMediaType* it=NULL; HRESULT hr;
     hr=MFCreateAttributes(&at,2); if(FAILED(hr)) return hr;
@@ -275,14 +470,14 @@ static HRESULT OpenWriter(int w,int h,const std::wstring& f,IMFSinkWriter** pw,D
     hr=MFCreateSinkWriterFromURL(f.c_str(),NULL,at,&wr);
     at->Release();
     if(FAILED(hr)){ LOGH(L"MFCreateSinkWriterFromURL",hr); return hr; }
-    UINT32 br=(UINT32)std::min<UINT64>(20000000ULL,std::max<UINT64>(1500000ULL,(UINT64)w*h*FPS/6));
+    UINT32 br=(UINT32)std::min<UINT64>(24000000ULL,std::max<UINT64>(2000000ULL,(UINT64)w*h*fps/6));
     hr=MFCreateMediaType(&ot); if(FAILED(hr)) goto bad;
     ot->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video);
     ot->SetGUID(MF_MT_SUBTYPE,wmv?MFVideoFormat_WMV3:MFVideoFormat_H264);
     ot->SetUINT32(MF_MT_AVG_BITRATE,br);
     ot->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive);
     MFSetAttributeSize(ot,MF_MT_FRAME_SIZE,(UINT32)w,(UINT32)h);
-    MFSetAttributeRatio(ot,MF_MT_FRAME_RATE,FPS,1);
+    MFSetAttributeRatio(ot,MF_MT_FRAME_RATE,(UINT32)fps,1);
     MFSetAttributeRatio(ot,MF_MT_PIXEL_ASPECT_RATIO,1,1);
     hr=wr->AddStream(ot,ps); if(FAILED(hr)){ LOGH(L"AddStream",hr); goto bad; }
     hr=MFCreateMediaType(&it); if(FAILED(hr)) goto bad;
@@ -290,7 +485,7 @@ static HRESULT OpenWriter(int w,int h,const std::wstring& f,IMFSinkWriter** pw,D
     it->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_NV12);
     it->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive);
     MFSetAttributeSize(it,MF_MT_FRAME_SIZE,(UINT32)w,(UINT32)h);
-    MFSetAttributeRatio(it,MF_MT_FRAME_RATE,FPS,1);
+    MFSetAttributeRatio(it,MF_MT_FRAME_RATE,(UINT32)fps,1);
     MFSetAttributeRatio(it,MF_MT_PIXEL_ASPECT_RATIO,1,1);
     hr=wr->SetInputMediaType(*ps,it,NULL);
     if(FAILED(hr)){ LOGH(L"SetInputMediaType(NV12)",hr); goto bad; }
@@ -302,16 +497,16 @@ bad:
     wr->Release(); return hr;
 }
 
-static void RecThread(RECT src,int w,int h,std::wstring mp4,std::wstring wmv){
+static void RecThread(RECT src,int tw,int th,int fps,std::wstring mp4,std::wstring wmv){
     HRESULT hc=CoInitializeEx(NULL,COINIT_MULTITHREADED);
     LOG(L"RecThread start");
     IMFSinkWriter* wr=NULL; DWORD st=0; HRESULT hr=S_OK; bool useWmv=false;
     if(!mfReady) hr=MF_E_NOT_INITIALIZED;
     if(SUCCEEDED(hr)){
-        hr=OpenWriter(w,h,mp4,&wr,&st,false);
+        hr=OpenWriter(tw,th,fps,mp4,&wr,&st,false);
         if(FAILED(hr)){
             LOG(L"H264 unavailable, falling back to WMV3");
-            HRESULT h2=OpenWriter(w,h,wmv,&wr,&st,true);
+            HRESULT h2=OpenWriter(tw,th,fps,wmv,&wr,&st,true);
             if(SUCCEEDED(h2)){ hr=S_OK; useWmv=true; } else hr=h2;
         }
     }
@@ -322,9 +517,19 @@ static void RecThread(RECT src,int w,int h,std::wstring mp4,std::wstring wmv){
         if(SUCCEEDED(hc)) CoUninitialize(); return;
     }
     LOG(useWmv?L"encoder: WMV3":L"encoder: H264");
+
+    const int sw=src.right-src.left, sh=src.bottom-src.top;
+    const double sc=std::min((double)tw/sw,(double)th/sh);
+    int dw=(int)(sw*sc)&~1, dh=(int)(sh*sc)&~1;
+    if(dw<2) dw=2; if(dh<2) dh=2;
+    const int dx=((tw-dw)/2)&~1, dy=((th-dh)/2)&~1;
+    const bool exact=(dw==sw && dh==sh);
+    { wchar_t b[192]; swprintf_s(b,L"capture %dx%d -> out %dx%d  fit %dx%d @%d,%d fps=%d",
+        sw,sh,tw,th,dw,dh,dx,dy,fps); LOG(b); }
+
     HDC scr=GetDC(NULL), mem=CreateCompatibleDC(scr);
     BITMAPINFO bi{}; bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth=w; bi.bmiHeader.biHeight=-h;
+    bi.bmiHeader.biWidth=tw; bi.bmiHeader.biHeight=-th;
     bi.bmiHeader.biPlanes=1; bi.bmiHeader.biBitCount=32; bi.bmiHeader.biCompression=BI_RGB;
     void* bits=NULL;
     HBITMAP dib=CreateDIBSection(scr,&bi,DIB_RGB_COLORS,&bits,NULL,0);
@@ -335,18 +540,44 @@ static void RecThread(RECT src,int w,int h,std::wstring mp4,std::wstring wmv){
         PostMessageW(hMain,WM_REC_BAD,0,0);
         if(SUCCEEDED(hc)) CoUninitialize(); return;
     }
-    const size_t ns=(size_t)w*h*3/2;
+    SetStretchBltMode(mem,HALFTONE);
+    SetBrushOrgEx(mem,0,0,NULL);
+
+    const size_t ns=(size_t)tw*th*3/2;
     std::vector<BYTE> nv(ns);
-    const LONGLONG dur=10000000LL/FPS;
+    const LONGLONG dur=10000000LL/fps;
     LONGLONG t=0;
     PostMessageW(hMain,WM_REC_OK,0,0);
+
     LARGE_INTEGER fq,nx; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&nx);
-    const LONGLONG step=fq.QuadPart/FPS;
+    const LONGLONG step=fq.QuadPart/fps;
+    const int curW=GetSystemMetrics(SM_CXCURSOR), curH=GetSystemMetrics(SM_CYCURSOR);
+
     while(!g.stopReq.load()){
         if(!g.paused.load()){
-            BitBlt(mem,0,0,w,h,scr,src.left,src.top,SRCCOPY);
-            PaintStrokesHDC(mem,src.left,src.top);
-            ToNV12((const BYTE*)bits,w*4,w,h,nv.data());
+            if(dx||dy) PatBlt(mem,0,0,tw,th,BLACKNESS);
+            if(exact) BitBlt(mem,dx,dy,sw,sh,scr,src.left,src.top,SRCCOPY);
+            else StretchBlt(mem,dx,dy,dw,dh,scr,src.left,src.top,sw,sh,SRCCOPY);
+
+            CURSORINFO ci{}; ci.cbSize=sizeof(ci);
+            if(GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)){
+                ICONINFO ii{};
+                int hx=0,hy=0;
+                if(GetIconInfo(ci.hCursor,&ii)){
+                    hx=(int)ii.xHotspot; hy=(int)ii.yHotspot;
+                    if(ii.hbmMask)  DeleteObject(ii.hbmMask);
+                    if(ii.hbmColor) DeleteObject(ii.hbmColor);
+                }
+                int px=dx+(int)((ci.ptScreenPos.x-src.left)*sc)-(int)(hx*sc);
+                int py=dy+(int)((ci.ptScreenPos.y-src.top )*sc)-(int)(hy*sc);
+                DrawIconEx(mem,px,py,ci.hCursor,(int)(curW*sc),(int)(curH*sc),0,NULL,DI_NORMAL);
+            }
+
+            { Graphics gfx(mem); gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+              PaintStrokes(gfx,src.left,src.top,sc,(double)dx,(double)dy); }
+
+            ToNV12((const BYTE*)bits,tw*4,tw,th,nv.data());
+
             IMFMediaBuffer* buf=NULL; IMFSample* smp=NULL; BYTE* d=NULL;
             hr=MFCreateMemoryBuffer((DWORD)ns,&buf);
             if(SUCCEEDED(hr)) hr=buf->Lock(&d,NULL,NULL);
@@ -364,7 +595,7 @@ static void RecThread(RECT src,int w,int h,std::wstring mp4,std::wstring wmv){
         nx.QuadPart+=step;
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         LONGLONG ms=(nx.QuadPart-now.QuadPart)*1000/fq.QuadPart;
-        if(ms>0) Sleep((DWORD)std::min<LONGLONG>(ms,1000/FPS));
+        if(ms>0) Sleep((DWORD)std::min<LONGLONG>(ms,1000/fps));
         else { QueryPerformanceCounter(&nx); Sleep(1); }
     }
     HRESULT hf=wr->Finalize(); LOGH(L"Finalize",hf);
@@ -385,20 +616,27 @@ static void StartRec(){
     if(g.recording.load()||g.selecting){ LOG(L"  busy -> ignored"); return; }
     if(!g.configured) SetFull();
     if(!mfReady){
+        Play(wavErr);
         MessageBoxW(hMain,L"Windows Media Foundation is unavailable.\nOn Windows 'N' editions install the Media Feature Pack.",
                     L"VS Recorder",MB_OK|MB_ICONERROR); return;
     }
     RECT s=g.rc;
-    int w=(s.right-s.left)&~1, h=(s.bottom-s.top)&~1;
-    if(w<32||h<32){ MessageBoxW(hMain,L"Capture area is too small (min 32x32).",L"VS Recorder",MB_OK|MB_ICONWARNING); return; }
-    s.right=s.left+w; s.bottom=s.top+h;
+    int cw=(s.right-s.left)&~1, ch=(s.bottom-s.top)&~1;
+    if(cw<32||ch<32){
+        Play(wavErr);
+        MessageBoxW(hMain,L"Capture area is too small (min 32x32).",L"VS Recorder",MB_OK|MB_ICONWARNING); return;
+    }
+    s.right=s.left+cw; s.bottom=s.top+ch;
+    int tw,th; OutSize(cw,ch,tw,th);
     g.outMp4=Stamp(L"mp4"); g.outWmv=Stamp(L"wmv");
     g.stopReq.store(false); g.paused.store(false);
     g.hr.store(0); g.fileOk.store(false); g.usedWmv.store(0); g.frames.store(0);
     if(g.th.joinable()) g.th.join();
     g.recording.store(true);
+    Play(wavRec);
+    HidePanel();
     UpdateStatus();
-    g.th=std::thread(RecThread,s,w,h,g.outMp4,g.outWmv);
+    g.th=std::thread(RecThread,s,tw,th,g.fps,g.outMp4,g.outWmv);
 }
 static void StopRec(bool msg){
     if(!g.recording.load()) return;
@@ -407,22 +645,27 @@ static void StopRec(bool msg){
     if(g.th.joinable()) g.th.join();
     g.recording.store(false); g.paused.store(false);
     KillTimer(hMain,1);
+    Play(wavStop);
+    ShowPanel();
+    SyncTray();
     UpdateStatus();
     if(msg){
         std::wstring f=g.usedWmv.load()?g.outWmv:g.outMp4;
-        if(g.fileOk.load())
+        if(g.fileOk.load()){
             MessageBoxW(hMain,(L"Saved\n\n"+f).c_str(),L"VS Recorder",MB_OK|MB_ICONINFORMATION);
-        else
+        } else {
+            Play(wavErr);
             MessageBoxW(hMain,(L"No valid file was produced.\nHRESULT: "+HrName((HRESULT)g.hr.load())+
                 L"\n\nSee VSRecorder-log.txt beside the EXE.").c_str(),
                 L"VS Recorder",MB_OK|MB_ICONERROR);
+        }
     }
 }
 static void TogglePause(){
     if(!g.recording.load()) return;
     g.paused.store(!g.paused.load());
     LOG(g.paused.load()?L"pause":L"resume");
-    UpdateStatus();
+    Play(wavTick); TrayTip(); UpdateStatus();
 }
 static void EscHotkey(bool on){
     if(!hMain) return;
@@ -439,20 +682,18 @@ static void ToggleDraw(){
     g.drawMode=!g.drawMode;
     EscHotkey(g.drawMode);
     ShowOverlay();
+    Play(wavTick);
     if(g.drawMode){ if(hOvl){ SetForegroundWindow(hOvl); SetFocus(hOvl); } }
-    else if(hMain){ SetForegroundWindow(hMain); SetFocus(hMain); }
+    else if(hMain && IsWindowVisible(hMain)){ SetForegroundWindow(hMain); SetFocus(hMain); }
     UpdateStatus();
-}
-static void ClearStrokes(){
-    { std::lock_guard<std::mutex> lk(g.mtx); g.strokes.clear(); }
-    LOG(L"strokes cleared"); OvlTouch(true);
 }
 void ExitDraw(){
     { std::lock_guard<std::mutex> lk(g.mtx); g.strokes.clear(); }
     g.drawMode=false;
     EscHotkey(false);
     ShowOverlay();
-    if(hMain){ SetForegroundWindow(hMain); SetFocus(hMain); }
+    Play(wavTick);
+    if(hMain && IsWindowVisible(hMain)){ SetForegroundWindow(hMain); SetFocus(hMain); }
     LOG(L"Esc: strokes cleared + Draw OFF");
     UpdateStatus();
 }
@@ -471,18 +712,18 @@ static void FinishSelect(){
     r.right=r.left+w; r.bottom=r.top+h;
     g.rc=r; g.mode=Mode::Region; g.configured=true; g.selecting=false;
     { wchar_t b[96]; swprintf_s(b,L"region %d,%d %dx%d",r.left,r.top,w,h); LOG(b); }
-    ShowOverlay(); UpdateStatus();
+    Play(wavTick); ShowOverlay(); UpdateStatus();
 }
 static void SetFull(){
     if(g.recording.load()) return;
     g.rc={0,0,GetSystemMetrics(SM_CXSCREEN)&~1,GetSystemMetrics(SM_CYSCREEN)&~1};
     g.mode=Mode::Full; g.configured=true;
-    LOG(L"mode full"); ShowOverlay(); UpdateStatus();
+    LOG(L"mode full"); Play(wavTick); ShowOverlay(); UpdateStatus();
 }
 static void StartSelect(){
     if(g.recording.load()) return;
     g.selecting=true; g.drawMode=false; EscHotkey(false);
-    LOG(L"select region"); ShowOverlay();
+    LOG(L"select region"); Play(wavTick); ShowOverlay();
     if(hOvl){ SetForegroundWindow(hOvl); SetFocus(hOvl); }
     UpdateStatus();
 }
@@ -526,40 +767,48 @@ LRESULT CALLBACK OvlProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
 }
 static HWND MakeOverlay(){
     WNDCLASSW wc{}; wc.lpfnWndProc=OvlProc; wc.hInstance=hInst;
-    wc.lpszClassName=L"VSOvlGlass"; wc.hCursor=LoadCursorW(NULL,IDC_CROSS);
+    wc.lpszClassName=L"VSOvlProd"; wc.hCursor=LoadCursorW(NULL,IDC_CROSS);
     RegisterClassW(&wc);
     return CreateWindowExW(WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TOOLWINDOW,
-        L"VSOvlGlass",L"",WS_POPUP,0,0,100,100,NULL,NULL,hInst,NULL);
+        L"VSOvlProd",L"",WS_POPUP,0,0,100,100,NULL,NULL,hInst,NULL);
 }
 
 /* ================= GLASS UI ================= */
 static void Layout(){
     const int pad=12,gap=6,bw=74,bh=34,by=42;
     for(int i=0;i<6;++i){ int x=pad+i*(bw+gap); btn[i]={x,by,x+bw,by+bh}; }
-    rClose={UI_W-12-18,10,UI_W-12,28};
-    rMin={rClose.left-24,10,rClose.left-6,28};
+    rRes  ={104,10,180,28};
+    rFps  ={186,10,238,28};
+    rSnd  ={422,10,440,28};
+    rMin  ={446,10,464,28};
+    rClose={470,10,488,28};
 }
-static bool ControlEnabled(int id){
+static bool CtrlVisible(int id){
+    if(id==C_RES||id==C_FPS) return !g.recording.load();
+    return true;
+}
+static bool CtrlEnabled(int id){
     switch(id){
     case 0: return !g.recording.load() && !g.selecting;
     case 1: return g.recording.load();
     case 2: return !g.selecting;
     case 3: return g.recording.load();
     case 4: case 5: return !g.recording.load();
-    case C_MIN: case C_CLOSE: return true;
+    case C_RES: case C_FPS: return !g.recording.load() && !g.selecting;
+    default: return true;
     }
-    return false;
 }
-static bool ControlActive(int id){
+static bool CtrlActive(int id){
     switch(id){
     case 1: return g.paused.load();
     case 2: return g.drawMode;
     case 4: return g.mode==Mode::Full;
     case 5: return g.mode==Mode::Region;
+    case C_RES: return g.resMode!=0;
     }
     return false;
 }
-static const wchar_t* ControlLabel(int id){
+static const wchar_t* CtrlLabel(int id){
     switch(id){
     case 0: return L"Record";
     case 1: return g.paused.load()?L"Resume":L"Pause";
@@ -570,15 +819,27 @@ static const wchar_t* ControlLabel(int id){
     }
     return L"";
 }
+static RECT CtrlRect(int id){
+    if(id>=0&&id<6) return btn[id];
+    switch(id){
+    case C_SND: return rSnd; case C_MIN: return rMin; case C_CLOSE: return rClose;
+    case C_RES: return rRes; case C_FPS: return rFps;
+    }
+    RECT z{0,0,0,0}; return z;
+}
 static int Hit(int x,int y){
     POINT p{x,y};
     for(int i=0;i<6;++i) if(PtInRect(&btn[i],p)) return i;
-    if(PtInRect(&rMin,p)) return C_MIN;
-    if(PtInRect(&rClose,p)) return C_CLOSE;
+    const int ids[]={C_SND,C_MIN,C_CLOSE,C_RES,C_FPS};
+    for(int k=0;k<5;++k){
+        int id=ids[k];
+        if(CtrlVisible(id) && PtInRect(&CtrlRect(id),p)) return id;
+    }
     return C_DRAG;
 }
 static void RoundPath(GraphicsPath& p,REAL x,REAL y,REAL w,REAL h,REAL r){
     REAL d=r*2.0f;
+    if(d>w) d=w; if(d>h) d=h;
     p.AddArc(x,y,d,d,180,90);
     p.AddArc(x+w-d,y,d,d,270,90);
     p.AddArc(x+w-d,y+h-d,d,d,0,90);
@@ -596,16 +857,36 @@ static void UiEnsure(){
 }
 static void BuildStatus(){
     std::wstring st=g.recording.load()?(g.paused.load()?L"PAUSED":L"RECORDING"):L"READY";
-    int w=g.rc.right-g.rc.left, h=g.rc.bottom-g.rc.top;
-    statusA = st + L"   ·   " + (g.mode==Mode::Full?L"FULL":L"REGION") + L"   ·   " +
-              std::to_wstring(w) + L"x" + std::to_wstring(h) + L"   ·   " +
-              (g.drawMode?L"DRAW ON":L"DRAW OFF") + L"   ·   " + std::to_wstring(FPS) + L" FPS";
-    if(!g.hkFail.empty())      statusB = L"Hotkey conflict: " + g.hkFail;
-    else if(g.recording.load())statusB = L"Saving  " + BaseName(g.usedWmv.load()?g.outWmv:g.outMp4);
-    else                       statusB = L"Ctrl+Shift+R / P / D / S   ·   Esc clears + Draw off   ·   drag to move";
+    int cw=g.rc.right-g.rc.left, ch=g.rc.bottom-g.rc.top, tw,th;
+    OutSize(cw&~1,ch&~1,tw,th);
+    wchar_t sz[96];
+    if(tw==(cw&~1) && th==(ch&~1)) swprintf_s(sz,L"%dx%d",tw,th);
+    else swprintf_s(sz,L"%dx%d → %dx%d",cw&~1,ch&~1,tw,th);
+    statusA = st + L"  ·  " + (g.mode==Mode::Full?L"FULL":L"REGION") + L"  ·  " + sz +
+              L"  ·  " + (g.drawMode?L"DRAW ON":L"DRAW OFF");
+    if(!g.hkFail.empty())       statusB=L"Hotkey conflict: "+g.hkFail;
+    else if(g.recording.load()) statusB=L"Saving  "+BaseName(g.usedWmv.load()?g.outWmv:g.outMp4);
+    else                        statusB=L"Ctrl+Shift+R / P / D / S  ·  Esc clears + Draw off  ·  drag to move";
+}
+static void Ripple(Graphics& gfx,int id){
+    if(!rip.on || rip.id!=id) return;
+    DWORD e=GetTickCount()-rip.t0;
+    if(e>320) return;
+    REAL t=(REAL)e/320.0f;
+    REAL r=6.0f+t*54.0f;
+    int a=(int)(120.0f*(1.0f-t));
+    if(a<=0) return;
+    RECT cr=CtrlRect(id);
+    GraphicsPath cp;
+    RoundPath(cp,(REAL)cr.left,(REAL)cr.top,(REAL)(cr.right-cr.left),(REAL)(cr.bottom-cr.top),
+              id<6?10.0f:9.0f);
+    gfx.SetClip(&cp);
+    SolidBrush rp(Color(Clamp255(a),255,255,255));
+    gfx.FillEllipse(&rp,rip.x-r,rip.y-r,r*2.0f,r*2.0f);
+    gfx.ResetClip();
 }
 static void RenderMain(){
-    if(!hMain || IsIconic(hMain)) return;
+    if(!hMain || IsIconic(hMain) || !IsWindowVisible(hMain)) return;
     UiEnsure(); if(!uiDib||!uiBits) return;
     BuildStatus();
     memset(uiBits,0,(size_t)UI_W*UI_H*4);
@@ -616,98 +897,139 @@ static void RenderMain(){
         gfx.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
         FontFamily famSegoe(L"Segoe UI");
-        const FontFamily* fam = (famSegoe.GetLastStatus()==Ok)
-                              ? &famSegoe : FontFamily::GenericSansSerif();
+        const FontFamily* fam=(famSegoe.GetLastStatus()==Ok)?&famSegoe:FontFamily::GenericSansSerif();
         Font fTitle(fam,11.5f,FontStyleBold);
-        Font fBtn(fam,11.0f,FontStyleBold);
-        Font fS1(fam,9.5f,FontStyleBold);
-        Font fS2(fam,9.0f,FontStyleRegular);
-        Font fTime(fam,10.0f,FontStyleBold);
+        Font fBtn  (fam,11.0f,FontStyleBold);
+        Font fChip (fam, 9.0f,FontStyleBold);
+        Font fS1   (fam, 9.5f,FontStyleBold);
+        Font fS2   (fam, 9.0f,FontStyleRegular);
+        Font fTime (fam,10.0f,FontStyleBold);
 
         StringFormat ctr; ctr.SetAlignment(StringAlignmentCenter); ctr.SetLineAlignment(StringAlignmentCenter);
-        StringFormat lft; lft.SetLineAlignment(StringAlignmentCenter); lft.SetTrimming(StringTrimmingEllipsisCharacter);
+        StringFormat lft; lft.SetLineAlignment(StringAlignmentCenter);
+        lft.SetTrimming(StringTrimmingEllipsisCharacter);
         lft.SetFormatFlags(StringFormatFlagsNoWrap);
 
-        /* ---- glass panel ---- */
         GraphicsPath panel;
         RoundPath(panel,0.5f,0.5f,(REAL)UI_W-1.0f,(REAL)UI_H-1.0f,18.0f);
-        {
-            LinearGradientBrush glass(Rect(0,0,UI_W,UI_H),
-                Color(208,10,10,14), Color(186,26,10,16), LinearGradientModeVertical);
-            gfx.FillPath(&glass,&panel);
-        }
+        { LinearGradientBrush glass(Rect(0,0,UI_W,UI_H),
+              Color(210,10,10,14),Color(188,26,10,16),LinearGradientModeVertical);
+          gfx.FillPath(&glass,&panel); }
         gfx.SetClip(&panel);
-        { SolidBrush a(Color(52,225,29,42));  gfx.FillEllipse(&a,-100.0f,-80.0f,320.0f,190.0f); }
-        { SolidBrush b(Color(34,255,70,80));  gfx.FillEllipse(&b,(REAL)UI_W-170.0f,(REAL)UI_H-100.0f,280.0f,180.0f); }
-        { SolidBrush c(Color(26,255,255,255));gfx.FillRectangle(&c,0.0f,0.0f,(REAL)UI_W,1.0f); }
-        { SolidBrush d(Color(150,225,29,42)); gfx.FillRectangle(&d,14.0f,34.0f,52.0f,2.0f); }
+        { SolidBrush a(Color(54,225,29,42));   gfx.FillEllipse(&a,-100.0f,-80.0f,320.0f,190.0f); }
+        { SolidBrush b(Color(34,255,70,80));   gfx.FillEllipse(&b,(REAL)UI_W-170.0f,(REAL)UI_H-100.0f,280.0f,180.0f); }
+        { SolidBrush c(Color(26,255,255,255)); gfx.FillRectangle(&c,0.0f,0.0f,(REAL)UI_W,1.0f); }
+        { SolidBrush d(Color(150,225,29,42));  gfx.FillRectangle(&d,14.0f,34.0f,52.0f,2.0f); }
         gfx.ResetClip();
         { Pen bd(Color(66,255,255,255),1.0f); gfx.DrawPath(&bd,&panel); }
 
-        /* ---- header ---- */
         { SolidBrush wh(Color(255,255,255,255));
           gfx.DrawString(L"VS RECORDER",-1,&fTitle,PointF(14.0f,9.0f),&wh); }
 
         if(g.recording.load()){
             DWORD t=GetTickCount()%1200;
             int a = t<600 ? 150+(int)(105*t/600) : 255-(int)(105*(t-600)/600);
-            SolidBrush dot(Color((BYTE)a,225,29,42));
+            SolidBrush dot(Color(Clamp255(a),225,29,42));
             gfx.FillEllipse(&dot,116.0f,14.0f,9.0f,9.0f);
-            unsigned sec=g.frames.load()/FPS;
+            unsigned sec=g.frames.load()/(unsigned)(g.fps>0?g.fps:20);
             wchar_t tb[32]; swprintf_s(tb,L"%02u:%02u",sec/60,sec%60);
             SolidBrush tm(Color(255,255,255,255));
             gfx.DrawString(tb,-1,&fTime,PointF(131.0f,10.0f),&tm);
         } else {
-            SolidBrush idle(Color(120,255,255,255));
-            gfx.DrawString(L"native windows capture",-1,&fS2,PointF(116.0f,11.0f),&idle);
+            const int chips[]={C_RES,C_FPS};
+            for(int k=0;k<2;++k){
+                int id=chips[k];
+                RECT cr=CtrlRect(id);
+                REAL x=(REAL)cr.left,y=(REAL)cr.top,w=(REAL)(cr.right-cr.left),h=(REAL)(cr.bottom-cr.top);
+                bool en=CtrlEnabled(id), ac=CtrlActive(id), hv=(hoverId==id&&en), pr=(pressId==id&&en);
+                GraphicsPath cp; RoundPath(cp,x,y,w,h,9.0f);
+                SolidBrush f(Color(en?(pr?60:(hv?46:26)):14,255,255,255));
+                gfx.FillPath(&f,&cp);
+                Pen bd(Color(ac?200:(en?(hv?96:44):20),ac?255:255,ac?90:255,ac?100:255),1.0f);
+                gfx.DrawPath(&bd,&cp);
+                Ripple(gfx,id);
+                wchar_t lb[32];
+                if(id==C_RES) wcscpy_s(lb,ResLabel());
+                else swprintf_s(lb,L"%d FPS",g.fps);
+                SolidBrush tx(Color(en?255:96,255,255,255));
+                RectF tr(x,y+(pr?1.0f:0.0f),w,h);
+                gfx.DrawString(lb,-1,&fChip,tr,&ctr,&tx);
+            }
         }
 
-        /* ---- window buttons ---- */
-        if(hoverId==C_MIN){ SolidBrush h(Color(46,255,255,255));
-            gfx.FillEllipse(&h,(REAL)rMin.left,(REAL)rMin.top,18.0f,18.0f); }
-        { Pen p(Color(220,255,255,255),1.6f);
-          gfx.DrawLine(&p,(REAL)rMin.left+5.0f,(REAL)rMin.top+9.5f,(REAL)rMin.left+13.0f,(REAL)rMin.top+9.5f); }
-        if(hoverId==C_CLOSE){ SolidBrush h(Color(235,225,29,42));
-            gfx.FillEllipse(&h,(REAL)rClose.left,(REAL)rClose.top,18.0f,18.0f); }
-        { Pen p(Color(235,255,255,255),1.6f);
-          REAL x=(REAL)rClose.left+5.5f,y=(REAL)rClose.top+5.5f,s=7.0f;
-          gfx.DrawLine(&p,x,y,x+s,y+s); gfx.DrawLine(&p,x+s,y,x,y+s); }
+        /* sound toggle */
+        {
+            REAL x=(REAL)rSnd.left,y=(REAL)rSnd.top;
+            bool hv=(hoverId==C_SND), pr=(pressId==C_SND);
+            GraphicsPath cp; RoundPath(cp,x,y,18.0f,18.0f,9.0f);
+            SolidBrush f(Color(pr?60:(hv?46:22),255,255,255)); gfx.FillPath(&f,&cp);
+            Ripple(gfx,C_SND);
+            SolidBrush ic(Color(g.sound?240:130,255,255,255));
+            POINT tri[3]={{(LONG)(x+5),(LONG)(y+7)},{(LONG)(x+8),(LONG)(y+7)},{(LONG)(x+11),(LONG)(y+4)}};
+            gfx.FillPolygon(&ic,tri,3);
+            gfx.FillRectangle(&ic,x+4.0f,y+7.0f,3.0f,4.0f);
+            Pen wv(Color(g.sound?230:90,255,255,255),1.3f);
+            if(g.sound){
+                gfx.DrawArc(&wv,x+10.0f,y+5.0f,5.0f,8.0f,-60,120);
+                gfx.DrawArc(&wv,x+12.0f,y+3.0f,6.0f,12.0f,-60,120);
+            } else {
+                Pen x2(Color(230,225,29,42),1.5f);
+                gfx.DrawLine(&x2,x+12.0f,y+6.0f,x+16.0f,y+12.0f);
+                gfx.DrawLine(&x2,x+16.0f,y+6.0f,x+12.0f,y+12.0f);
+            }
+        }
+        /* minimise to tray */
+        {
+            REAL x=(REAL)rMin.left,y=(REAL)rMin.top;
+            if(hoverId==C_MIN){ SolidBrush h(Color(46,255,255,255));
+                GraphicsPath cp; RoundPath(cp,x,y,18.0f,18.0f,9.0f); gfx.FillPath(&h,&cp); }
+            Ripple(gfx,C_MIN);
+            Pen p(Color(225,255,255,255),1.6f);
+            gfx.DrawLine(&p,x+5.0f,y+12.0f,x+13.0f,y+12.0f);
+        }
+        /* close */
+        {
+            REAL x=(REAL)rClose.left,y=(REAL)rClose.top;
+            if(hoverId==C_CLOSE){ SolidBrush h(Color(235,225,29,42));
+                GraphicsPath cp; RoundPath(cp,x,y,18.0f,18.0f,9.0f); gfx.FillPath(&h,&cp); }
+            Ripple(gfx,C_CLOSE);
+            Pen p(Color(238,255,255,255),1.6f);
+            gfx.DrawLine(&p,x+5.5f,y+5.5f,x+12.5f,y+12.5f);
+            gfx.DrawLine(&p,x+12.5f,y+5.5f,x+5.5f,y+12.5f);
+        }
 
-        /* ---- control buttons ---- */
         for(int i=0;i<6;++i){
             REAL x=(REAL)btn[i].left, y=(REAL)btn[i].top;
             REAL w=(REAL)(btn[i].right-btn[i].left), h=(REAL)(btn[i].bottom-btn[i].top);
-            bool en=ControlEnabled(i), ac=ControlActive(i);
-            bool hv=(hoverId==i && en), pr=(pressId==i && en);
+            bool en=CtrlEnabled(i), ac=CtrlActive(i);
+            bool hv=(hoverId==i&&en), pr=(pressId==i&&en);
             GraphicsPath bp; RoundPath(bp,x,y,w,h,10.0f);
             Rect ir(btn[i].left,btn[i].top,(INT)w,(INT)h);
-
             if(i==0 && en){
-                LinearGradientBrush g(ir,
-                    Color(255,pr?200:255,pr?30:59,pr?40:71),
-                    Color(255,pr?150:190,pr?10:14,pr?20:28), LinearGradientModeVertical);
-                gfx.FillPath(&g,&bp);
+                LinearGradientBrush lg(ir,
+                    Color(255,Clamp255(pr?200:255),Clamp255(pr?30:59),Clamp255(pr?40:71)),
+                    Color(255,Clamp255(pr?150:190),Clamp255(pr?10:14),Clamp255(pr?20:28)),
+                    LinearGradientModeVertical);
+                gfx.FillPath(&lg,&bp);
                 if(hv){ SolidBrush gl(Color(40,255,255,255)); gfx.FillPath(&gl,&bp); }
                 Pen bd(Color(120,255,255,255),1.0f); gfx.DrawPath(&bd,&bp);
             } else if(ac && en){
-                SolidBrush f(Color(pr?235:210,190,16,30)); gfx.FillPath(&f,&bp);
+                SolidBrush f(Color(Clamp255(pr?235:210),190,16,30)); gfx.FillPath(&f,&bp);
                 if(hv){ SolidBrush gl(Color(34,255,255,255)); gfx.FillPath(&gl,&bp); }
                 Pen bd(Color(200,255,90,100),1.0f); gfx.DrawPath(&bd,&bp);
             } else {
-                SolidBrush f(Color(en?(pr?58:(hv?46:28)):14,255,255,255)); gfx.FillPath(&f,&bp);
-                Pen bd(Color(en?(hv?96:44):20,255,255,255),1.0f); gfx.DrawPath(&bd,&bp);
+                SolidBrush f(Color(Clamp255(en?(pr?58:(hv?46:28)):14),255,255,255)); gfx.FillPath(&f,&bp);
+                Pen bd(Color(Clamp255(en?(hv?96:44):20),255,255,255),1.0f); gfx.DrawPath(&bd,&bp);
             }
             if(i==0 && !en){ SolidBrush veil(Color(120,10,10,14)); gfx.FillPath(&veil,&bp); }
-
+            Ripple(gfx,i);
             SolidBrush tx(Color(en?255:96,255,255,255));
             RectF tr(x,y+(pr?1.0f:0.0f),w,h);
-            gfx.DrawString(ControlLabel(i),-1,&fBtn,tr,&ctr,&tx);
-
+            gfx.DrawString(CtrlLabel(i),-1,&fBtn,tr,&ctr,&tx);
             if(ac && i>=4){ SolidBrush d(Color(255,225,29,42));
                 gfx.FillEllipse(&d,x+w/2.0f-2.0f,y+h-6.0f,4.0f,4.0f); }
         }
 
-        /* ---- status ---- */
         { SolidBrush s1(Color(240,255,255,255));
           RectF r1(14.0f,84.0f,(REAL)UI_W-28.0f,15.0f);
           gfx.DrawString(statusA.c_str(),-1,&fS1,r1,&lft,&s1); }
@@ -724,10 +1046,14 @@ static void RenderMain(){
     UpdateLayeredWindow(hMain,scr,&dst,&sz,mem,&src,0,&bf,ULW_ALPHA);
     SelectObject(mem,o); DeleteDC(mem); ReleaseDC(NULL,scr);
 }
-static void UpdateStatus(){ RenderMain(); }
+static void UpdateStatus(){ RenderMain(); TrayTip(); }
 
+static void StartRipple(int id,int x,int y){
+    rip.on=true; rip.id=id; rip.x=(REAL)x; rip.y=(REAL)y; rip.t0=GetTickCount();
+    SetTimer(hMain,2,16,NULL);
+}
 static void Activate(int id){
-    if(!ControlEnabled(id)){ LOG(L"control disabled -> ignored"); return; }
+    if(!CtrlEnabled(id)){ LOG(L"control disabled -> ignored"); Play(wavErr); return; }
     switch(id){
     case 0: LOG(L"click Record"); StartRec(); break;
     case 1: LOG(L"click Pause");  TogglePause(); break;
@@ -735,8 +1061,19 @@ static void Activate(int id){
     case 3: LOG(L"click Stop");   StopRec(true); break;
     case 4: LOG(L"click Full");   SetFull(); break;
     case 5: LOG(L"click Region"); StartSelect(); break;
-    case C_MIN: ShowWindow(hMain,SW_MINIMIZE); break;
-    case C_CLOSE: DestroyWindow(hMain); break;
+    case C_SND:
+        g.sound=!g.sound; PutSet(L"sound",g.sound?1:0);
+        LOG(g.sound?L"sound ON":L"sound OFF");
+        if(g.sound) Play(wavTick);
+        UpdateStatus(); break;
+    case C_RES:
+        g.resMode=(g.resMode+1)%3; PutSet(L"res",g.resMode);
+        LOG(std::wstring(L"output ")+ResLabel()); Play(wavClick); UpdateStatus(); break;
+    case C_FPS:
+        g.fps=(g.fps==20)?30:20; PutSet(L"fps",g.fps);
+        LOG(L"fps changed"); Play(wavClick); UpdateStatus(); break;
+    case C_MIN: Play(wavClick); HidePanel(); break;
+    case C_CLOSE: Play(wavClick); DestroyWindow(hMain); break;
     }
 }
 static void RegHK(HWND h,int id,WCHAR k,const wchar_t* nm){
@@ -759,12 +1096,19 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h,&ps); RenderMain(); EndPaint(h,&ps); return 0; }
     case WM_SIZE: RenderMain(); return 0;
-    case WM_TIMER: RenderMain(); return 0;
+    case WM_EXITSIZEMOVE: SavePos(); RenderMain(); return 0;
+    case WM_TIMER:
+        if(wp==1){ TrayTip(); RenderMain(); }
+        else if(wp==2){
+            if(GetTickCount()-rip.t0>320){ rip.on=false; KillTimer(h,2); }
+            RenderMain();
+        }
+        return 0;
     case WM_SETCURSOR:
         if(LOWORD(lp)==HTCLIENT){
             POINT pt; GetCursorPos(&pt); ScreenToClient(h,&pt);
             int c=Hit(pt.x,pt.y);
-            SetCursor(LoadCursorW(NULL,(c>=0&&ControlEnabled(c))?IDC_HAND:IDC_ARROW));
+            SetCursor(LoadCursorW(NULL,(c>=0&&CtrlEnabled(c))?IDC_HAND:IDC_ARROW));
             return TRUE;
         }
         break;
@@ -772,7 +1116,8 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
         int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
         int c=Hit(x,y);
         if(c!=hoverId){ hoverId=c; RenderMain(); }
-        TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,h,0}; TrackMouseEvent(&tme);
+        TRACKMOUSEEVENT tme; tme.cbSize=sizeof(tme); tme.dwFlags=TME_LEAVE;
+        tme.hwndTrack=h; tme.dwHoverTime=0; TrackMouseEvent(&tme);
         return 0; }
     case WM_MOUSELEAVE:
         if(hoverId!=C_NONE){ hoverId=C_NONE; RenderMain(); }
@@ -780,8 +1125,11 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
     case WM_LBUTTONDOWN: {
         int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
         int c=Hit(x,y);
-        if(c>=0){ pressId=c; RenderMain(); SetCapture(h); }
-        else { ReleaseCapture(); SendMessageW(h,WM_NCLBUTTONDOWN,HTCAPTION,lp); }
+        if(c>=0){
+            pressId=c; StartRipple(c,x,y);
+            if(CtrlEnabled(c)) Play(wavClick);
+            RenderMain(); SetCapture(h);
+        } else { ReleaseCapture(); SendMessageW(h,WM_NCLBUTTONDOWN,HTCAPTION,lp); }
         return 0; }
     case WM_LBUTTONUP: {
         int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
@@ -805,25 +1153,36 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
         case HK_STP: StopRec(true); return 0;
         case HK_ESC: ExitDraw(); return 0; }
         break;
+    case WM_TRAY: {
+        WORD ev=LOWORD(lp);
+        if(ev==WM_LBUTTONUP || ev==NIN_SELECT || ev==WM_LBUTTONDBLCLK) ShowPanel();
+        else if(ev==WM_RBUTTONUP || ev==WM_CONTEXTMENU) TrayMenu();
+        return 0; }
     case WM_REC_OK:
-        LOG(L"recording started"); SetTimer(h,1,400,NULL); UpdateStatus(); return 0;
+        LOG(L"recording started"); SetTimer(h,1,400,NULL); SyncTray(); UpdateStatus(); return 0;
     case WM_REC_BAD:
         g.recording.store(false); KillTimer(h,1);
         if(g.th.joinable()) g.th.join();
+        Play(wavErr); ShowPanel(); SyncTray();
         MessageBoxW(h,(L"Encoder failed to start.\nHRESULT: "+HrName((HRESULT)g.hr.load())+
             L"\n\nSee VSRecorder-log.txt.").c_str(),L"VS Recorder",MB_OK|MB_ICONERROR);
         UpdateStatus(); return 0;
     case WM_REC_END:
         if(g.th.joinable()) g.th.join();
-        g.recording.store(false); KillTimer(h,1); UpdateStatus(); return 0;
+        g.recording.store(false); KillTimer(h,1); SyncTray(); UpdateStatus(); return 0;
+    case WM_QUERYENDSESSION:
+        StopRec(false); return TRUE;
     case WM_DESTROY:
         UnregisterHotKey(h,HK_REC); UnregisterHotKey(h,HK_PAU);
         UnregisterHotKey(h,HK_DRW); UnregisterHotKey(h,HK_STP);
         UnregisterHotKey(h,HK_ESC);
-        KillTimer(h,1);
+        KillTimer(h,1); KillTimer(h,2);
         StopRec(false);
+        SavePos();
+        TrayRemove();
         if(ovlDib){ DeleteObject(ovlDib); ovlDib=NULL; }
-        if(uiDib){ DeleteObject(uiDib); uiDib=NULL; }
+        if(uiDib){ DeleteObject(uiDib);  uiDib=NULL; }
+        PlaySoundW(NULL,NULL,0);
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h,m,wp,lp);
@@ -832,13 +1191,21 @@ LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int show){
     hInst=hi;
     logPath=Dir()+L"\\VSRecorder-log.txt";
-    LOG(L"==== VS Recorder start (glass ui) ====");
+    LOG(L"==== VS Recorder start (tray + hd + sound) ====");
+
+    oneInstance=CreateMutexW(NULL,TRUE,L"VSRecorder.SingleInstance");
+    if(oneInstance && GetLastError()==ERROR_ALREADY_EXISTS){
+        MessageBoxW(NULL,L"VS Recorder is already running.\nCheck the system tray.",
+                    L"VS Recorder",MB_OK|MB_ICONINFORMATION);
+        return 0;
+    }
     SetProcessDPIAware();
+    SettingsInit(); LoadSettings(); SoundInit();
     CoInitializeEx(NULL,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     HRESULT hm=MFStartup(MF_VERSION,MFSTARTUP_FULL);
     mfReady=SUCCEEDED(hm); LOGH(L"MFStartup",hm);
-    { wchar_t b[128]; swprintf_s(b,L"screen %dx%d",
-        GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)); LOG(b); }
+    { wchar_t b[160]; swprintf_s(b,L"screen %dx%d  save=%s",
+        GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),SaveDir().c_str()); LOG(b); }
     if(mfReady){
         MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,MFVideoFormat_NV12};
         MFT_REGISTER_TYPE_INFO out{MFMediaType_Video,MFVideoFormat_H264};
@@ -853,13 +1220,16 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int show){
 
     WNDCLASSW wc{}; wc.style=CS_HREDRAW|CS_VREDRAW; wc.lpfnWndProc=MainProc;
     wc.hInstance=hi; wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
-    wc.hIcon=LoadIconW(hi,MAKEINTRESOURCE(1)); wc.lpszClassName=L"VSMainGlass";
+    wc.hIcon=LoadIconW(hi,MAKEINTRESOURCE(1)); wc.lpszClassName=L"VSMainProd";
     RegisterClassW(&wc);
 
     int sw=GetSystemMetrics(SM_CXSCREEN), sh=GetSystemMetrics(SM_CYSCREEN);
+    int px=GetSet(L"x",(sw-UI_W)/2), py=GetSet(L"y",sh-UI_H-28);
+    if(px<0||px>sw-UI_W) px=(sw-UI_W)/2;
+    if(py<0||py>sh-UI_H) py=sh-UI_H-28;
+
     hMain=CreateWindowExW(WS_EX_LAYERED|WS_EX_APPWINDOW,
-        L"VSMainGlass",L"VS Recorder",WS_POPUP,
-        (sw-UI_W)/2, sh-UI_H-28, UI_W,UI_H, NULL,NULL,hi,NULL);
+        L"VSMainProd",L"VS Recorder",WS_POPUP,px,py,UI_W,UI_H,NULL,NULL,hi,NULL);
     if(!hMain){ LOG(L"CreateWindow main FAILED"); return 1; }
     ExclCapture(hMain);
     SetWindowPos(hMain,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
@@ -878,9 +1248,11 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int show){
     while(GetMessageW(&msg,NULL,0,0)){ TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     StopRec(false);
+    TrayRemove();
     GdiplusShutdown(gt);
     if(mfReady) MFShutdown();
     CoUninitialize();
+    if(oneInstance){ ReleaseMutex(oneInstance); CloseHandle(oneInstance); }
     LOG(L"==== exit ====");
     return (int)msg.wParam;
 }
