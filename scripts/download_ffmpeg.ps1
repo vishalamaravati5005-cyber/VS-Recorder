@@ -1,41 +1,28 @@
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$urls = @(
-    "https://github.com/m-ab-s/FFmpeg-Builds/releases/latest/download/ffmpeg-master-win32-static.zip",
-    "https://github.com/m-ab-s/FFmpeg-Builds/releases/latest/download/ffmpeg-master-win32-gpl.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win32-gpl.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-latest-win32-gpl.zip"
-)
+$url = "https://github.com/defisym/FFmpeg-Builds-Win32/releases/latest/download/ffmpeg-master-latest-win32-gpl.zip"
 
-$ok = $false
+Write-Host "Downloading FFmpeg from: $url"
 
-foreach ($url in $urls) {
-    Write-Host "Trying: $url"
+Remove-Item ffmpeg.zip -ErrorAction SilentlyContinue
+Remove-Item ffmpeg_tmp -Recurse -Force -ErrorAction SilentlyContinue
 
-    try {
-        Remove-Item ffmpeg.zip -ErrorAction SilentlyContinue
-        Remove-Item ffmpeg_tmp -Recurse -Force -ErrorAction SilentlyContinue
+try {
+    Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip -UseBasicParsing
+    Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_tmp -Force
 
-        Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip -UseBasicParsing
-        Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_tmp -Force
+    $exe = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter ffmpeg.exe |
+        Where-Object { !$_.PSIsContainer } |
+        Select-Object -First 1
 
-        $exe = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter ffmpeg.exe |
-            Where-Object { !$_.PSIsContainer } |
-            Select-Object -First 1
-
-        if ($exe) {
-            Copy-Item $exe.FullName -Destination ffmpeg.exe -Force
-            Write-Host "Found ffmpeg: $($exe.FullName)"
-            $ok = $true
-            break
-        }
+    if ($exe) {
+        Copy-Item $exe.FullName -Destination ffmpeg.exe -Force
+        Write-Host "Successfully downloaded ffmpeg.exe from $($exe.FullName)"
+    } else {
+        throw "Could not find ffmpeg.exe in the downloaded archive"
     }
-    catch {
-        Write-Host "Failed: $_"
-    }
-}
-
-if (-not $ok) {
+} catch {
+    Write-Host "Failed to download: $_"
     throw "Could not download ffmpeg.exe"
 }

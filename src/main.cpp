@@ -97,7 +97,6 @@ static bool g_selDragging = false;
 static POINT g_selStart{ 0, 0 };
 static POINT g_selEnd{ 0, 0 };
 
-// Forward declarations
 void UpdateStatus();
 void ShowDrawOverlay();
 void SetFullScreen();
@@ -108,9 +107,6 @@ void StopRecording(bool showSave = true);
 void RecordLoop(RECT src, int w, int h, int fps);
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-// -----------------------------
-// Helpers
-// -----------------------------
 bool FileExists(const std::wstring& path)
 {
     DWORD attr = GetFileAttributesW(path.c_str());
@@ -175,13 +171,10 @@ bool TryExcludeFromCapture(HWND hwnd)
 
     if (!fn) return false;
 
-    // WDA_EXCLUDEFROMCAPTURE = 17
+    // WDA_EXCLUDEFROMCAPTURE = 17 (Windows 11 22H2+)
     return fn(hwnd, 17) ? true : false;
 }
 
-// -----------------------------
-// FFmpeg pipe
-// -----------------------------
 bool StartFFmpeg(int w, int h, int fps, const std::wstring& out)
 {
     std::wstring ffmpeg = GetFfmpegPath();
@@ -299,9 +292,6 @@ void StopFFmpeg()
     }
 }
 
-// -----------------------------
-// Recording
-// -----------------------------
 void RecordLoop(RECT src, int w, int h, int fps)
 {
     HDC hdcScreen = GetDC(NULL);
@@ -330,9 +320,10 @@ void RecordLoop(RECT src, int w, int h, int fps)
         {
             BitBlt(hdcMem, 0, 0, w, h, hdcScreen, src.left, src.top, SRCCOPY);
 
-            // If overlay is excluded from capture, or overlay is hidden,
-            // draw strokes manually into encoded frames.
-            bool manualDraw = g.overlayExcluded || !g.drawMode;
+            // If overlay is excluded from capture (Win 11+), we must draw strokes 
+            // manually into encoded frames so they appear in the recorded video.
+            // If not excluded (Win 7/8/10), the screen capture naturally sees the overlay window.
+            bool manualDraw = g.overlayExcluded && g.drawMode;
 
             if (manualDraw)
             {
@@ -522,9 +513,6 @@ void ToggleDraw()
     UpdateStatus();
 }
 
-// -----------------------------
-// Overlay / selection / drawing
-// -----------------------------
 void CancelSelection()
 {
     g.selecting = false;
@@ -913,9 +901,6 @@ HWND CreateOverlayWindow()
     return h;
 }
 
-// -----------------------------
-// UI
-// -----------------------------
 void UpdateStatus()
 {
     std::wstring state = g.recording
@@ -1110,7 +1095,7 @@ void CreateButtons(HWND hwnd)
     int x = 12;
     int y = 76;
     int gap = 12;
-    int bw = 153;
+    int bw = 150; // Adjusted to perfectly fit 1000px width
     int bh = 64;
 
     for (int i = 0; i < 6; ++i)
@@ -1227,7 +1212,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_MEASUREITEM:
         {
             LPMEASUREITEMSTRUCT mis = (LPMEASUREITEMSTRUCT)lParam;
-            mis->itemWidth = 153;
+            mis->itemWidth = 150;
             mis->itemHeight = 64;
             return TRUE;
         }
