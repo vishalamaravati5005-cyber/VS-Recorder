@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 
 #pragma comment(lib,"mf.lib")
 #pragma comment(lib,"mfplat.lib")
@@ -223,8 +224,10 @@ static void OvlRender()
         Graphics gfx(&bmp);
         gfx.SetSmoothingMode(SmoothingModeAntiAlias);
         /* alpha=1 => invisible but RECEIVES MOUSE (alpha 0 would be click-through) */
-        SolidBrush bg(Color(1,0,0,0));
-        gfx.FillRectangle(&bg,0,0,w,h);
+        /* Reset pixels outright. An alpha-1 brush only BLENDs and never
+           erases old strokes. 0x01010101 = premultiplied BGRA alpha 1:
+           hit-testable, and neutral (no black dim). */
+        memset(ovlBits, 0x01, (size_t)w * h * 4);
 
         if(g.selecting){
             FontFamily fam(L"Segoe UI");
