@@ -8,21 +8,15 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-add_executable(VSRecorder WIN32
-  src/main.cpp
-  src/resource.rc
-)
+add_executable(VSRecorder WIN32 src/main.cpp src/resource.rc)
 
 target_compile_definitions(VSRecorder PRIVATE
-  UNICODE _UNICODE _WIN32_WINNT=0x0601 WINVER=0x0601 NOMINMAX
-)
+  UNICODE _UNICODE _WIN32_WINNT=0x0601 WINVER=0x0601 NOMINMAX)
 
 target_link_libraries(VSRecorder PRIVATE
-  mf mfplat mfreadwrite mfuuid
-  gdiplus ole32 user32 gdi32 shell32 advapi32
-)
+  mf mfplat mfreadwrite mfuuid gdiplus ole32 user32 gdi32 shell32 advapi32)
 
 if(MSVC)
-  target_compile_options(VSRecorder PRIVATE /W3)
-  target_link_options(VSRecorder PRIVATE "/MANIFEST:NO")
+  target_compile_options(VSRecorder PRIVATE /W3 /O2 /Oi /Ot /GL /EHsc /MT)
+  target_link_options(VSRecorder PRIVATE /MANIFEST:NO /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS)
 endif()
