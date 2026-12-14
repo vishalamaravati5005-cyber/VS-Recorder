@@ -61,7 +61,6 @@ struct AppState
     std::atomic<bool> stopRequested{ false };
     bool drawMode = false;
     bool selecting = false;
-    bool overlayExcluded = false;
 
     CaptureMode mode = CaptureMode::FullScreen;
     RECT captureRect{ 0, 0, 800, 600 };
@@ -71,8 +70,6 @@ struct AppState
 
     IMFSinkWriter* pWriter = NULL;
     DWORD streamIndex = 0;
-    LONGLONG rtStart = 0;
-    LONGLONG rtDuration = 0;
 
     std::thread recordThread;
     int fps = 30;
@@ -98,12 +95,6 @@ void ClearStrokes();
 void StopRecording(bool showSave = true);
 void RecordLoop(RECT src, int w, int h, int fps);
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
-bool FileExists(const std::wstring& path)
-{
-    DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
-}
 
 std::wstring GetModuleDir()
 {
@@ -133,16 +124,6 @@ RECT NormalizeRect(const POINT& a, const POINT& b)
     r.right = std::max(a.x, b.x);
     r.bottom = std::max(a.y, b.y);
     return r;
-}
-
-bool TryExcludeFromCapture(HWND hwnd)
-{
-    typedef BOOL(WINAPI* SetWindowDisplayAffinityProc)(HWND, DWORD);
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32) return false;
-    SetWindowDisplayAffinityProc fn = (SetWindowDisplayAffinityProc)GetProcAddress(user32, "SetWindowDisplayAffinity");
-    if (!fn) return false;
-    return fn(hwnd, 17) ? true : false;
 }
 
 HRESULT CreateMediaWriter(int w, int h, int fps, const std::wstring& path)
@@ -232,6 +213,30 @@ done:
     return hr;
 }
 
+void DrawStrokesOnDC(HDC hdc, int offsetX, int offsetY)
+{
+    Graphics gfx(hdc);
+    gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+    gfx.TranslateTransform((REAL)-offsetX, (REAL)-offsetY);
+
+    Pen pen(Color(255, 255, 64, 64), 4.0f);
+    pen.SetStartCap(LineCapRound);
+    pen.SetEndCap(LineCapRound);
+    SolidBrush brush(Color(255, 255, 64, 64));
+
+    std::lock_guard<std::mutex> lock(g.strokeMutex);
+    for (const auto& s : g.strokes) {
+        if (s.pts.empty()) continue;
+        if (s.pts.size() == 1) {
+            gfx.FillEllipse(&brush, s.pts[0].x - 2.0f, s.pts[0].y - 2.0f, 4.0f, 4.0f);
+        } else {
+            for (size_t i = 1; i < s.pts.size(); ++i) {
+                gfx.DrawLine(&pen, s.pts[i - 1].x, s.pts[i - 1].y, s.pts[i].x, s.pts[i].y);
+            }
+        }
+    }
+}
+
 void RecordLoop(RECT src, int w, int h, int fps)
 {
     HDC hdcScreen = GetDC(NULL);
@@ -261,26 +266,9 @@ void RecordLoop(RECT src, int w, int h, int fps)
         if (!g.pauseFlag.load()) {
             BitBlt(hdcMem, 0, 0, w, h, hdcScreen, src.left, src.top, SRCCOPY);
 
-            bool manualDraw = g.overlayExcluded && g.drawMode;
-            if (manualDraw) {
-                Graphics gfx(hdcMem);
-                gfx.SetSmoothingMode(SmoothingModeAntiAlias);
-                Pen pen(Color(255, 255, 64, 64), 4.0f);
-                pen.SetStartCap(LineCapRound);
-                pen.SetEndCap(LineCapRound);
-                SolidBrush brush(Color(255, 255, 64, 64));
-
-                std::lock_guard<std::mutex> lock(g.strokeMutex);
-                for (const auto& s : g.strokes) {
-                    if (s.pts.empty()) continue;
-                    if (s.pts.size() == 1) {
-                        gfx.FillEllipse(&brush, s.pts[0].x - 2.0f, s.pts[0].y - 2.0f, 4.0f, 4.0f);
-                    } else {
-                        for (size_t i = 1; i < s.pts.size(); ++i) {
-                            gfx.DrawLine(&pen, s.pts[i - 1].x, s.pts[i - 1].y, s.pts[i].x, s.pts[i].y);
-                        }
-                    }
-                }
+            // ALWAYS draw strokes in video when in draw mode
+            if (g.drawMode) {
+                DrawStrokesOnDC(hdcMem, src.left, src.top);
             }
 
             BYTE* pSrc = (BYTE*)bits;
@@ -492,6 +480,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 HGDIOBJ old = SelectObject(mem, bmp);
                 Graphics gfx(mem);
                 gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+                
+                // Transparent background
                 gfx.FillRectangle(&SolidBrush(Color(255, 1, 2, 3)), 0, 0, w, h);
 
                 if (g.selecting) {
@@ -502,20 +492,13 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         RECT r = NormalizeRect(g_selStart, g_selEnd);
                         gfx.DrawRectangle(&Pen(Color(255, 0, 220, 255), 3.0f), r.left, r.top, r.right - r.left, r.bottom - r.top);
                     }
-                } else {
-                    Pen pen(Color(255, 255, 64, 64), 4.0f);
-                    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound);
-                    SolidBrush brush(Color(255, 255, 64, 64));
-                    std::lock_guard<std::mutex> lock(g.strokeMutex);
-                    for (const auto& s : g.strokes) {
-                        if (s.pts.empty()) continue;
-                        if (s.pts.size() == 1) gfx.FillEllipse(&brush, s.pts[0].x - 2.0f, s.pts[0].y - 2.0f, 4.0f, 4.0f);
-                        else {
-                            for (size_t i = 1; i < s.pts.size(); ++i)
-                                gfx.DrawLine(&pen, s.pts[i - 1].x, s.pts[i - 1].y, s.pts[i].x, s.pts[i].y);
-                        }
-                    }
+                } else if (g.drawMode) {
+                    // Draw strokes on overlay
+                    WINDOWPOS wp;
+                    GetWindowRect(hwnd, &rc);
+                    DrawStrokesOnDC(mem, rc.left, rc.top);
                 }
+                
                 BitBlt(ps.hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
                 SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
             }
@@ -528,8 +511,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_selDragging = true; g_selStart = { x, y }; g_selEnd = { x, y };
                 SetCapture(hwnd);
             } else if (g.drawMode) {
-                Stroke s;
+                // Convert client coords to screen coords
                 POINT pt = { x, y };
+                ClientToScreen(hwnd, &pt);
+                
+                Stroke s;
                 s.pts.push_back(pt);
                 {
                     std::lock_guard<std::mutex> lock(g.strokeMutex);
@@ -546,6 +532,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_selEnd = { x, y }; InvalidateRect(hwnd, NULL, FALSE);
             } else if (g.drawMode && !g.selecting && (wParam & MK_LBUTTON)) {
                 POINT pt = { x, y };
+                ClientToScreen(hwnd, &pt);
+                
                 std::lock_guard<std::mutex> lock(g.strokeMutex);
                 if (!g.strokes.empty()) {
                     auto& v = g.strokes.back().pts;
@@ -587,7 +575,6 @@ HWND CreateOverlayWindow()
 
     HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"VSRecorderOverlay", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, g_hInst, NULL);
     SetLayeredWindowAttributes(h, RGB(1, 2, 3), 0, LWA_COLORKEY);
-    g.overlayExcluded = TryExcludeFromCapture(h);
     return h;
 }
 
@@ -787,7 +774,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
 
     g_hwndMain = CreateWindowExW(WS_EX_APPWINDOW, L"VSRecorderMain", L"VS Recorder", style, sx, sy, ww, wh, NULL, NULL, hInstance, NULL);
-    TryExcludeFromCapture(g_hwndMain);
     g_hwndOverlay = CreateOverlayWindow();
 
     int sw = GetSystemMetrics(SM_CXSCREEN) & ~1;
