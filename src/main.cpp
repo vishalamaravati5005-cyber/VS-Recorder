@@ -146,7 +146,7 @@ bool TryExcludeFromCapture(HWND hwnd)
     if (!user32) return false;
     SetWindowDisplayAffinityProc fn = (SetWindowDisplayAffinityProc)GetProcAddress(user32, "SetWindowDisplayAffinity");
     if (!fn) return false;
-    return fn(hwnd, 17) ? true : false; // WDA_EXCLUDEFROMCAPTURE
+    return fn(hwnd, 17) ? true : false;
 }
 
 bool StartFFmpeg(int w, int h, int fps, const std::wstring& out)
@@ -504,8 +504,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_selDragging = true; g_selStart = { x, y }; g_selEnd = { x, y };
                 SetCapture(hwnd);
             } else if (g.drawMode) {
-                std::lock_guard<std::mutex> lock(g.strokeMutex);
-                g.strokes.push_back({ {x, y} });
+                // FIXED: Explicit Stroke initialization
+                Stroke s;
+                POINT pt = { x, y };
+                s.pts.push_back(pt);
+                {
+                    std::lock_guard<std::mutex> lock(g.strokeMutex);
+                    g.strokes.push_back(s);
+                }
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -516,11 +522,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g.selecting && g_selDragging) {
                 g_selEnd = { x, y }; InvalidateRect(hwnd, NULL, FALSE);
             } else if (g.drawMode && !g.selecting && (wParam & MK_LBUTTON)) {
+                POINT pt = { x, y };
                 std::lock_guard<std::mutex> lock(g.strokeMutex);
                 if (!g.strokes.empty()) {
                     auto& v = g.strokes.back().pts;
-                    if (v.empty() || v.back().x != x || v.back().y != y) {
-                        v.push_back({ x, y });
+                    if (v.empty() || v.back().x != pt.x || v.back().y != pt.y) {
+                        v.push_back(pt);
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
                 }
