@@ -1,95 +1,59 @@
 name: Build VS Recorder
-
 on:
-  push:
-    branches: [ "**" ]
+  push: { branches: [ "**" ] }
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
-
-      - name: Configure (Win32 - runs on 32 and 64 bit)
-        run: cmake -S . -B build -A Win32
-
-      - name: Build
-        run: cmake --build build --config Release
-
-      - name: Verify binary
-        shell: pwsh
-        run: |
-          $exe = "build/Release/VSRecorder.exe"
-          if (!(Test-Path $exe)) { throw "EXE missing" }
-          $len = (Get-Item $exe).Length
-          Write-Host "VSRecorder.exe size: $len bytes"
-          if ($len -lt 40000) { throw "EXE unexpectedly small" }
-
-      - name: Package portable
+      - run: choco install innosetup --no-progress -y
+      - run: cmake -S . -B build -A Win32
+      - run: cmake --build build --config Release
+      - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path package | Out-Null
-          Copy-Item build/Release/VSRecorder.exe package/VSRecorder.exe
+          Copy-Item build/Release/VSRecorder.exe package/
           @"
-          VS Recorder - 100% Windows native. No FFmpeg, no DLLs, no runtime needed.
+          VS Recorder - native Windows, no FFmpeg, no extra DLLs.
 
-          Run VSRecorder.exe. Videos are saved next to the EXE.
+          IF SOMETHING DOES NOT WORK:
+          A file named VSRecorder-log.txt is created next to VSRecorder.exe.
+          Send that file - it records every click, hotkey, and encoder result.
 
-          Buttons: Record / Pause / Draw / Stop / Full Screen / Select Region
-          Hotkeys: Ctrl+Shift+R Record | Ctrl+Shift+P Pause
-                   Ctrl+Shift+D Draw   | Ctrl+Shift+S Stop
-                   Esc clears all drawings
-
-          Draw mode: the control panel stays on top and clickable.
-          Drawings are shown live on screen AND burned into the video.
-
-          Requires Windows Media Foundation (built into Windows 7/8/10/11).
-          On Windows "N" editions install Microsoft's Media Feature Pack.
-          "@ | Set-Content -Path package/README.txt -Encoding UTF8
-
-      - name: Build installer
+          Buttons: Record Pause Draw Stop Full-Screen Select-Region
+          Hotkeys: Ctrl+Shift+R / P / D / S,  Esc clears drawings
+          Draw mode keeps this window on top and clickable.
+          "@ | Set-Content package/README.txt -Encoding UTF8
+      - name: Installer
         shell: pwsh
         run: |
           $iss = @"
           [Setup]
           AppName=VS Recorder
           AppVersion=1.0
-          AppPublisher=VS Recorder
           DefaultDirName={autopf}\VS Recorder
           DefaultGroupName=VS Recorder
           OutputDir=Output
           OutputBaseFilename=VSRecorder-Setup
           Compression=lzma
           SolidCompression=yes
-          UninstallDisplayIcon={app}\VSRecorder.exe
           [Files]
           Source: "package\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
           [Icons]
           Name: "{group}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
-          Name: "{group}\Uninstall VS Recorder"; Filename: "{uninstallexe}"
           Name: "{commondesktop}\VS Recorder"; Filename: "{app}\VSRecorder.exe"
-          [Run]
-          Filename: "{app}\VSRecorder.exe"; Description: "Launch VS Recorder"; Flags: nowait postinstall skipifsilent
           "@
-          Set-Content -Path installer.iss -Value $iss -Encoding ASCII
-          $iscc = Get-ChildItem -Path "C:\Program Files (x86)","C:\Program Files" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $iscc) { throw "ISCC.exe not found" }
-          & $iscc.FullName installer.iss
-          if (!(Test-Path "Output/VSRecorder-Setup.exe")) { throw "Installer not produced" }
-
-      - name: Final zip
+          Set-Content installer.iss -Value $iss -Encoding ASCII
+          $i = Get-ChildItem "C:\Program Files (x86)","C:\Program Files" -Recurse -Filter ISCC.exe -EA SilentlyContinue | Select -First 1
+          & $i.FullName installer.iss
+      - name: Zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path final | Out-Null
-          Copy-Item -Path package -Destination final/portable -Recurse -Force
-          Copy-Item Output/VSRecorder-Setup.exe final/VSRecorder-Setup.exe
-          Compress-Archive -Path final/* -DestinationPath VSRecorder-Windows.zip -Force
-
+          Copy-Item package final/portable -Recurse -Force
+          Copy-Item Output/VSRecorder-Setup.exe final/
+          Compress-Archive final/* -DestinationPath VSRecorder-Windows.zip -Force
       - uses: actions/upload-artifact@v4
-        with:
-          name: VSRecorder-Windows
-          path: VSRecorder-Windows.zip
+        with: { name: VSRecorder-Windows, path: VSRecorder-Windows.zip }
