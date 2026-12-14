@@ -1095,7 +1095,7 @@ void CreateButtons(HWND hwnd)
     int x = 12;
     int y = 76;
     int gap = 12;
-    int bw = 150; // Adjusted to perfectly fit 1000px width
+    int bw = 150;
     int bh = 64;
 
     for (int i = 0; i < 6; ++i)

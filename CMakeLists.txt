@@ -32,4 +32,6 @@ target_link_libraries(VSRecorder PRIVATE
 
 if(MSVC)
   target_compile_options(VSRecorder PRIVATE /W3)
+  # Disable auto-generated manifest to prevent duplicate resource error with the one in resource.rc
+  target_link_options(VSRecorder PRIVATE "/MANIFEST:NO")
 endif()
