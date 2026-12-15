@@ -541,7 +541,78 @@ static HRESULT OpenWriter(int w,int h,int fps,const std::wstring& f,IMFSinkWrite
             CoTaskMemFree(mixFmt); mixFmt=NULL;
         }
     }
+    /* --- try to add system audio (WASAPI loopback -> AAC) --- */
+    DWORD audioStream=0; bool hasAudio=false;
+    std::thread audioTh; WAVEFORMATEX* mixFmt=NULL;
+    {
+        IMMDeviceEnumerator* ae=NULL;
+        if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),NULL,CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),(void**)&ae))){
+            IMMDevice* ad=NULL;
+            if(SUCCEEDED(ae->GetDefaultAudioEndpoint(eRender,eConsole,&ad))){
+                IAudioClient* aa=NULL;
+                if(SUCCEEDED(ad->Activate(__uuidof(IAudioClient),CLSCTX_ALL,NULL,(void**)&aa))){
+                    aa->GetMixFormat(&mixFmt); aa->Release();
+                }
+                ad->Release();
+            }
+            ae->Release();
+        }
+    }
+    if(mixFmt){
+        IMFMediaType* ao=NULL; MFCreateMediaType(&ao);
+        ao->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio);
+        ao->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_AAC);
+        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,mixFmt->nSamplesPerSec);
+        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,mixFmt->nChannels);
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,192000);
+        ao->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT,TRUE);
+        HRESULT ha=wr->AddStream(ao,&audioStream);
+        ao->Release();
+        if(SUCCEEDED(ha)){
+            IMFMediaType* ai=NULL; MFCreateMediaType(&ai);
+            ai->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio);
+            ai->SetGUID(MF_MT_SUBTYPE,
+                (mixFmt->wFormatTag==WAVE_FORMAT_IEEE_FLOAT)?MFAudioFormat_Float:MFAudioFormat_PCM);
+            ai->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,mixFmt->nSamplesPerSec);
+            ai->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,mixFmt->nChannels);
+            ai->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,mixFmt->wBitsPerSample);
+            ai->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT,mixFmt->nBlockAlign);
+            ai->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,mixFmt->nAvgBytesPerSec);
+            ai->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT,TRUE);
+            ha=wr->SetInputMediaType(audioStream,ai,NULL);
+            ai->Release();
+        }
+        if(SUCCEEDED(ha)){
+            hasAudio=true;
+            LOG(L"audio stream configured");
+        } else {
+            LOGH(L"audio stream FAILED, video only",ha);
+            CoTaskMemFree(mixFmt); mixFmt=NULL;
+        }
+    }
     hr=wr->BeginWriting();
+    if(FAILED(hr) && hasAudio){
+        LOG(L"BeginWriting failed with audio, retrying video-only");
+        /* destroy and recreate without audio */
+        wr->Release(); wr=NULL;
+        CoTaskMemFree(mixFmt); mixFmt=NULL; hasAudio=false;
+        hr=OpenWriter(inW,inH,inW,inH,mp4,&wr,&st,false);
+        if(SUCCEEDED(hr)) hr=wr->BeginWriting();
+    }
+    if(FAILED(hr)){
+        LOGH(L"BeginWriting FAILED",hr);
+        g.hr.store((long)hr);
+        if(wr) wr->Release();
+        PostMessageW(hMain,WM_REC_BAD,0,0);
+        if(SUCCEEDED(hc)) CoUninitialize(); return;
+    }
+    if(hasAudio){
+        audioTh=std::thread(AudioCaptureThread,wr,audioStream,&g.stopReq,mixFmt);
+        LOG(L"recording WITH system audio");
+    } else {
+        LOG(L"recording video only");
+    }
     if(FAILED(hr) && hasAudio){
         LOG(L"BeginWriting failed with audio, retrying video-only");
         /* destroy and recreate without audio */
