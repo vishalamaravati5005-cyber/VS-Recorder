@@ -556,7 +556,10 @@ static void RecThread(RECT src,int tw,int th,int fps,std::wstring mp4,std::wstri
     while(!g.stopReq.load()){
         if(!g.paused.load()){
             if(dx||dy) PatBlt(mem,0,0,tw,th,BLACKNESS);
+            bool ovlWasShown=(hOvl&&IsWindowVisible(hOvl));
+            if(ovlWasShown) ShowWindow(hOvl,SW_HIDE);
             if(exact) BitBlt(mem,dx,dy,sw,sh,scr,src.left,src.top,SRCCOPY);
+            if(ovlWasShown) ShowWindow(hOvl,SW_SHOWNA);
             else StretchBlt(mem,dx,dy,dw,dh,scr,src.left,src.top,sw,sh,SRCCOPY);
 
             CURSORINFO ci{}; ci.cbSize=sizeof(ci);
@@ -966,7 +969,7 @@ static void RenderMain(){
             Ripple(gfx,C_SND);
             SolidBrush ic(Color(g.sound?240:130,255,255,255));
             POINT tri[3]={{(LONG)(x+5),(LONG)(y+7)},{(LONG)(x+8),(LONG)(y+7)},{(LONG)(x+11),(LONG)(y+4)}};
-            gfx.FillPolygon(&ic,tri,3);
+            
             gfx.FillRectangle(&ic,x+4.0f,y+7.0f,3.0f,4.0f);
             Pen wv(Color(g.sound?230:90,255,255,255),1.3f);
             if(g.sound){
