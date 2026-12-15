@@ -24,6 +24,8 @@
 #include <mfobjects.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <gdiplus.h>
 #include <vector>
 #include <mutex>
@@ -489,12 +491,144 @@ static HRESULT OpenWriter(int w,int h,int fps,const std::wstring& f,IMFSinkWrite
     MFSetAttributeRatio(it,MF_MT_PIXEL_ASPECT_RATIO,1,1);
     hr=wr->SetInputMediaType(*ps,it,NULL);
     if(FAILED(hr)){ LOGH(L"SetInputMediaType(NV12)",hr); goto bad; }
-    hr=wr->BeginWriting(); if(FAILED(hr)){ LOGH(L"BeginWriting",hr); goto bad; }
+    /* --- try to add system audio (WASAPI loopback -> AAC) --- */
+    DWORD audioStream=0; bool hasAudio=false;
+    std::thread audioTh; WAVEFORMATEX* mixFmt=NULL;
+    {
+        IMMDeviceEnumerator* ae=NULL;
+        if(SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),NULL,CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),(void**)&ae))){
+            IMMDevice* ad=NULL;
+            if(SUCCEEDED(ae->GetDefaultAudioEndpoint(eRender,eConsole,&ad))){
+                IAudioClient* aa=NULL;
+                if(SUCCEEDED(ad->Activate(__uuidof(IAudioClient),CLSCTX_ALL,NULL,(void**)&aa))){
+                    aa->GetMixFormat(&mixFmt); aa->Release();
+                }
+                ad->Release();
+            }
+            ae->Release();
+        }
+    }
+    if(mixFmt){
+        IMFMediaType* ao=NULL; MFCreateMediaType(&ao);
+        ao->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio);
+        ao->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_AAC);
+        ao->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,mixFmt->nSamplesPerSec);
+        ao->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,mixFmt->nChannels);
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,192000);
+        ao->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT,TRUE);
+        HRESULT ha=wr->AddStream(ao,&audioStream);
+        ao->Release();
+        if(SUCCEEDED(ha)){
+            IMFMediaType* ai=NULL; MFCreateMediaType(&ai);
+            ai->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio);
+            ai->SetGUID(MF_MT_SUBTYPE,
+                (mixFmt->wFormatTag==WAVE_FORMAT_IEEE_FLOAT)?MFAudioFormat_Float:MFAudioFormat_PCM);
+            ai->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,mixFmt->nSamplesPerSec);
+            ai->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,mixFmt->nChannels);
+            ai->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,mixFmt->wBitsPerSample);
+            ai->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT,mixFmt->nBlockAlign);
+            ai->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,mixFmt->nAvgBytesPerSec);
+            ai->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT,TRUE);
+            ha=wr->SetInputMediaType(audioStream,ai,NULL);
+            ai->Release();
+        }
+        if(SUCCEEDED(ha)){
+            hasAudio=true;
+            LOG(L"audio stream configured");
+        } else {
+            LOGH(L"audio stream FAILED, video only",ha);
+            CoTaskMemFree(mixFmt); mixFmt=NULL;
+        }
+    }
+    hr=wr->BeginWriting();
+    if(FAILED(hr) && hasAudio){
+        LOG(L"BeginWriting failed with audio, retrying video-only");
+        /* destroy and recreate without audio */
+        wr->Release(); wr=NULL;
+        CoTaskMemFree(mixFmt); mixFmt=NULL; hasAudio=false;
+        hr=OpenWriter(inW,inH,inW,inH,mp4,&wr,&st,false);
+        if(SUCCEEDED(hr)) hr=wr->BeginWriting();
+    }
+    if(FAILED(hr)){
+        LOGH(L"BeginWriting FAILED",hr);
+        g.hr.store((long)hr);
+        if(wr) wr->Release();
+        PostMessageW(hMain,WM_REC_BAD,0,0);
+        if(SUCCEEDED(hc)) CoUninitialize(); return;
+    }
+    if(hasAudio){
+        audioTh=std::thread(AudioCaptureThread,wr,audioStream,&g.stopReq,mixFmt);
+        LOG(L"recording WITH system audio");
+    } else {
+        LOG(L"recording video only");
+    } if(FAILED(hr)){ LOGH(L"BeginWriting",hr); goto bad; }
     ot->Release(); it->Release(); *pw=wr; return S_OK;
 bad:
     if(ot) ot->Release();
     if(it) it->Release();
     wr->Release(); return hr;
+}
+
+
+static void AudioCaptureThread(IMFSinkWriter* wr, DWORD audioStream,
+                                std::atomic<bool>* stopFlag, WAVEFORMATEX* fmt){
+    HRESULT hc=CoInitializeEx(NULL,COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* enu=NULL; IMMDevice* dev=NULL;
+    IAudioClient* ac=NULL; IAudioCaptureClient* cap=NULL;
+    HANDLE aEvt=NULL; bool ok=false;
+    HRESULT hr=CoCreateInstance(__uuidof(MMDeviceEnumerator),NULL,CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator),(void**)&enu);
+    if(SUCCEEDED(hr)) hr=enu->GetDefaultAudioEndpoint(eRender,eConsole,&dev);
+    if(SUCCEEDED(hr)) hr=dev->Activate(__uuidof(IAudioClient),CLSCTX_ALL,NULL,(void**)&ac);
+    if(SUCCEEDED(hr)) hr=ac->Initialize(AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_EVENTCALLBACK,2000000,0,fmt,NULL);
+    if(SUCCEEDED(hr)){
+        aEvt=CreateEventW(NULL,FALSE,FALSE,NULL);
+        ac->SetEventHandle(aEvt);
+        hr=ac->GetService(__uuidof(IAudioCaptureClient),(void**)&cap);
+    }
+    if(SUCCEEDED(hr)){ hr=ac->Start(); ok=true; LOG(L"audio loopback started"); }
+    else{ LOGH(L"audio loopback FAILED",hr); }
+    const LONGLONG fd=10000000LL/(fmt->nSamplesPerSec?fmt->nSamplesPerSec:48000);
+    LONGLONG at=0;
+    while(ok&&!stopFlag->load()){
+        WaitForSingleObject(aEvt,200);
+        BYTE* data=NULL; UINT32 frames=0; DWORD flags=0;
+        hr=cap->GetBuffer(&data,&frames,&flags,NULL,NULL);
+        if(SUCCEEDED(hr)&&frames>0){
+            UINT32 ds=frames*fmt->nBlockAlign;
+            IMFMediaBuffer* buf=NULL; IMFSample* smp=NULL;
+            HRESULT h2=MFCreateMemoryBuffer(ds,&buf);
+            if(SUCCEEDED(h2)){
+                BYTE* dst=NULL; buf->Lock(&dst,NULL,NULL);
+                if(flags&AUDCLNT_BUFFERFLAGS_SILENT) memset(dst,0,ds);
+                else memcpy(dst,data,ds);
+                buf->Unlock(); buf->SetCurrentLength(ds);
+                h2=MFCreateSample(&smp);
+                if(SUCCEEDED(h2)){
+                    smp->AddBuffer(buf);
+                    smp->SetSampleTime(at);
+                    smp->SetSampleDuration(frames*fd);
+                    { std::lock_guard<std::mutex> lk(gWriterMtx);
+                      h2=wr->WriteSample(audioStream,smp); }
+                    smp->Release();
+                }
+                buf->Release();
+            }
+            if(FAILED(h2)) break;
+            at+=frames*fd;
+        }
+        if(cap) cap->ReleaseBuffer(frames);
+    }
+    if(ac) ac->Stop();
+    if(cap) cap->Release();
+    if(ac) ac->Release();
+    if(dev) dev->Release();
+    if(enu) enu->Release();
+    if(aEvt) CloseHandle(aEvt);
+    if(SUCCEEDED(hc)) CoUninitialize();
+    LOG(L"audio thread exit");
 }
 
 static void RecThread(RECT src,int tw,int th,int fps,std::wstring mp4,std::wstring wmv){
@@ -589,7 +723,7 @@ static void RecThread(RECT src,int tw,int th,int fps,std::wstring mp4,std::wstri
             if(SUCCEEDED(hr)) hr=smp->AddBuffer(buf);
             if(SUCCEEDED(hr)) hr=smp->SetSampleTime(t);
             if(SUCCEEDED(hr)) hr=smp->SetSampleDuration(dur);
-            if(SUCCEEDED(hr)) hr=wr->WriteSample(st,smp);
+            if(SUCCEEDED(hr)) { std::lock_guard<std::mutex> lk(gWriterMtx); hr=wr->WriteSample(st,smp); }
             if(smp) smp->Release();
             if(buf) buf->Release();
             if(FAILED(hr)){ LOGH(L"WriteSample",hr); g.hr.store((long)hr); break; }
@@ -601,6 +735,8 @@ static void RecThread(RECT src,int tw,int th,int fps,std::wstring mp4,std::wstri
         if(ms>0) Sleep((DWORD)std::min<LONGLONG>(ms,1000/fps));
         else { QueryPerformanceCounter(&nx); Sleep(1); }
     }
+    if(hasAudio){ g.stopReq.store(true); if(audioTh.joinable()) audioTh.join(); }
+    if(mixFmt) CoTaskMemFree(mixFmt);
     HRESULT hf=wr->Finalize(); LOGH(L"Finalize",hf);
     wr->Release();
     SelectObject(mem,old); DeleteObject(dib); DeleteDC(mem); ReleaseDC(NULL,scr);
@@ -631,7 +767,7 @@ static void StartRec(){
     }
     s.right=s.left+cw; s.bottom=s.top+ch;
     int tw,th; OutSize(cw,ch,tw,th);
-    g.outMp4=Stamp(L"mp4"); g.outWmv=Stamp(L"wmv");
+    g.outMp4=Stamp(L"mp4"); g.outWmv=Stamp(L"mp4");
     g.stopReq.store(false); g.paused.store(false);
     g.hr.store(0); g.fileOk.store(false); g.usedWmv.store(0); g.frames.store(0);
     if(g.th.joinable()) g.th.join();
