@@ -704,7 +704,7 @@ static void RenderMain(){
             DWORD t=GetTickCount()%1200;
             int a=t<600?150+(int)(105*t/600):255-(int)(105*(t-600)/600);
             SolidBrush dot(Color(C255(a),225,29,42));
-            gfx.FillEllipse(&dot,116,14,9.0f,9.0f);
+            gfx.FillEllipse(&dot,116.0f,14.0f,9.0f,9.0f);
             unsigned sec=g.frames.load()/(unsigned)FPS;
             wchar_t tb[32]; swprintf_s(tb,L"%02u:%02u",sec/60,sec%60);
             Font ftm(&fam,10.0f,FontStyleBold);
