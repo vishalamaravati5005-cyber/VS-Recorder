@@ -109,6 +109,15 @@ static void LOGH(const wchar_t* w,HRESULT hr){
 }
 
 /* ================= HELPERS ================= */
+
+/* forward declarations */
+static void SavePos();
+static void ShowOverlay();
+static void RenderMain();
+static void HidePanel();
+static void ShowPanel();
+static void OvlRender();
+
 static BYTE C255(int v){ return (BYTE)(v<0?0:(v>255?255:v)); }
 static std::wstring Dir(){
     wchar_t p[MAX_PATH]={}; GetModuleFileNameW(NULL,p,MAX_PATH);
@@ -257,7 +266,7 @@ static void PaintStrokes(Graphics& gfx,int ox,int oy){
     for(const Stroke& s:g.strokes){
         if(s.pts.empty()) continue;
         if(s.pts.size()==1)
-            gfx.FillEllipse(&dot,s.pts[0].x-ox-PENW/2.0f,s.pts[0].y-oy-PENW/2.0f,(REAL)PENW,(REAL)PENW);
+            gfx.FillEllipse(&dot,(REAL)(s.pts[0].x-ox)-PENW/2.0f,(REAL)(s.pts[0].y-oy)-PENW/2.0f,(REAL)PENW,(REAL)PENW);
         else
             for(size_t i=1;i<s.pts.size();++i)
                 gfx.DrawLine(&pen,s.pts[i-1].x-ox,s.pts[i-1].y-oy,s.pts[i].x-ox,s.pts[i].y-oy);
@@ -273,7 +282,7 @@ static void PaintClickFx(Graphics& gfx,int ox,int oy){
         REAL r=6.0f+t*42.0f;
         int a=(int)(230.0f*(1.0f-t));
         SolidBrush fill(Color(C255((int)(200*(1.0f-t))),255,255,0));
-        gfx.FillEllipse(&fill,x-6,y-6,12,12);
+        gfx.FillEllipse(&fill,x-6.0f,y-6.0f,12.0f,12.0f);
         Pen ring(Color(C255(a),255,255,255),2.5f);
         gfx.DrawEllipse(&ring,x-r,y-r,r*2,r*2);
         Pen ring2(Color(C255(a/2),255,255,0),2.0f);
@@ -695,7 +704,7 @@ static void RenderMain(){
             DWORD t=GetTickCount()%1200;
             int a=t<600?150+(int)(105*t/600):255-(int)(105*(t-600)/600);
             SolidBrush dot(Color(C255(a),225,29,42));
-            gfx.FillEllipse(&dot,116,14,9,9);
+            gfx.FillEllipse(&dot,116,14,9.0f,9.0f);
             unsigned sec=g.frames.load()/(unsigned)FPS;
             wchar_t tb[32]; swprintf_s(tb,L"%02u:%02u",sec/60,sec%60);
             Font ftm(&fam,10.0f,FontStyleBold);
